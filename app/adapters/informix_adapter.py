@@ -1,0 +1,514 @@
+from datetime import datetime, timedelta
+from ipaddress import IPv4Address
+
+import jaydebeapi  # type: ignore[import-untyped]
+
+from app.core.database import informix_manager
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
+
+
+class InformixSPINAdapter:
+    """
+    Адаптер для работы с БД SPIN3 (Informix).
+    Полностью заменяет query_star.java.
+
+    Поддерживает 4 режима поиска (как в Java):
+    - login_op / login_inf: поиск по логину
+    - mac_op / mac_inf: поиск по MAC-адресу (station_id)
+    - ip_op / ip_inf: поиск по IP-адресу (framed_ip)
+    """
+
+    _FILTER_LOGIN = 'login'
+    _FILTER_MAC = 'station_id'
+    _FILTER_IP = 'framed_ip'
+
+    def __init__(self) -> None:
+        self._conn: jaydebeapi.Connection | None = None
+
+    def _get_connection(self) -> jaydebeapi.Connection:
+        if self._conn is None:
+            self._conn = informix_manager.get_connection()
+        return self._conn
+
+    def get_sessions_mac_op(self, mac_address: str) -> list[dict[str, object]]:
+        """
+        Режим mac_op: поиск по MAC за текущий день.
+        Не принимает диапазон дат — использует только сегодняшнюю таблицу.
+        """
+        normalized_mac = self._normalize_mac(mac_address)
+        logger.info('mac_op: querying MAC={} for today', normalized_mac)
+
+        today = datetime.now()
+        day = today.day
+        table_name = f'o_spin_3:sb_d{day:02d}'
+
+        logger.info('mac_op: using table {}', table_name)
+
+        ts_from = int(today.replace(hour=0, minute=0, second=0).timestamp())
+        ts_to = int(today.replace(hour=23, minute=59, second=59).timestamp())
+
+        sessions = self._query_sessions_single_table(
+            table_name=table_name,
+            filter_field=self._FILTER_MAC,
+            filter_value=normalized_mac,
+            ts_from=ts_from,
+            ts_to=ts_to,
+        )
+        logger.info('mac_op: found {} sessions', len(sessions))
+        return sessions
+
+    def get_sessions_login_op(self, login: str) -> list[dict[str, object]]:
+        """
+        Режим login_op: поиск по логину за текущий день.
+        Не принимает диапазон дат — использует только сегодняшнюю таблицу.
+        """
+        cleaned_login = self._clean_login(login)
+        logger.info(
+            'login_op: querying login={} (cleaned={}) for today', login, cleaned_login
+        )
+
+        today = datetime.now()
+        day = today.day
+        table_name = f'o_spin_3:sb_d{day:02d}'
+
+        logger.info('login_op: using table {}', table_name)
+
+        ts_from = int(today.replace(hour=0, minute=0, second=0).timestamp())
+        ts_to = int(today.replace(hour=23, minute=59, second=59).timestamp())
+
+        sessions = self._query_sessions_single_table(
+            table_name=table_name,
+            filter_field=self._FILTER_LOGIN,
+            filter_value=cleaned_login,
+            ts_from=ts_from,
+            ts_to=ts_to,
+        )
+        logger.info('login_op: found {} sessions', len(sessions))
+        return sessions
+
+    def get_sessions_ip_op(self, ip_address: str) -> list[dict[str, object]]:
+        """
+        Режим ip_op: поиск по IP за текущий день.
+        Не принимает диапазон дат — использует только сегодняшнюю таблицу.
+        """
+        ip_int = self._ip_to_int(ip_address)
+        logger.info('ip_op: querying IP={} (int={}) for today', ip_address, ip_int)
+
+        today = datetime.now()
+        day = today.day
+        table_name = f'o_spin_3:sb_d{day:02d}'
+
+        logger.info('ip_op: using table {}', table_name)
+
+        ts_from = int(today.replace(hour=0, minute=0, second=0).timestamp())
+        ts_to = int(today.replace(hour=23, minute=59, second=59).timestamp())
+
+        sessions = self._query_sessions_single_table(
+            table_name=table_name,
+            filter_field=self._FILTER_IP,
+            filter_value=str(ip_int),
+            ts_from=ts_from,
+            ts_to=ts_to,
+        )
+        logger.info('ip_op: found {} sessions', len(sessions))
+        return sessions
+
+    def get_sessions_login_inf(
+        self,
+        login: str,
+        date_from: datetime,
+        date_to: datetime,
+    ) -> list[dict[str, object]]:
+        """
+        Режим login_inf: поиск по логину с диапазоном дат.
+        Может использовать несколько таблиц (дневные + месячные).
+        """
+        cleaned_login = self._clean_login(login)
+        logger.info(
+            'login_inf: querying login={} (cleaned={}), range=[{}, {}]',
+            login,
+            cleaned_login,
+            date_from.isoformat(),
+            date_to.isoformat(),
+        )
+        return self._query_sessions_multi_table(
+            filter_field=self._FILTER_LOGIN,
+            filter_value=cleaned_login,
+            date_from=date_from,
+            date_to=date_to,
+        )
+
+    def _query_sessions_single_table(
+        self,
+        table_name: str,
+        filter_field: str,
+        filter_value: str,
+        ts_from: int,
+        ts_to: int,
+    ) -> list[dict[str, object]]:
+        """
+        Запрос сессий из одной таблицы с SQL LEFT JOIN.
+        Всё слияние Start/Stop происходит на стороне БД.
+        """
+        if filter_field not in (self._FILTER_LOGIN, self._FILTER_MAC, self._FILTER_IP):
+            raise ValueError(f'Invalid filter field: {filter_field}')
+        if not all(c.isalnum() or c in ('_', ':') for c in table_name):
+            raise ValueError(f'Invalid table name: {table_name}')
+
+        sql = f"""
+            SELECT 
+                s.user_name,
+                s.login,
+                s.session_id,
+                s.nas_ip,
+                s.framed_ip,
+                s.station_id,
+                s.timestamp AS timestamp_start,
+                s.circuit_id,
+                st.timestamp AS timestamp_stop,
+                st.session_time,
+                st.input_octets,
+                st.output_octets
+            FROM {table_name} s
+            LEFT JOIN {table_name} st ON (
+                s.session_id = st.session_id
+                AND st.status_type = 'Stop'
+                AND st.timestamp BETWEEN ? AND ?
+            )
+            WHERE s.{filter_field} = ?
+              AND s.status_type = 'Start'
+              AND s.timestamp BETWEEN ? AND ?
+            ORDER BY s.timestamp
+        """
+
+        conn = self._get_connection()
+        sessions: list[dict[str, object]] = []
+
+        try:
+            logger.info(
+                'Querying sessions from {} with LEFT JOIN: {}={}, ts=[{}, {}]',
+                table_name,
+                filter_field,
+                filter_value,
+                ts_from,
+                ts_to,
+            )
+
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, [ts_from, ts_to, filter_value, ts_from, ts_to])
+                rows = cursor.fetchall()
+
+                logger.info('Table {} returned {} sessions', table_name, len(rows))
+
+                for row in rows:
+                    session = self._row_to_session(row)
+                    sessions.append(session)
+            finally:
+                cursor.close()
+
+        except Exception as e:
+            logger.error(
+                'CRITICAL ERROR querying table {} (field={}, value={}, ts=[{}, {}]): {}',
+                table_name,
+                filter_field,
+                filter_value,
+                ts_from,
+                ts_to,
+                e,
+                exc_info=True,
+            )
+
+        return sessions
+
+    def _query_sessions_multi_table(
+        self,
+        filter_field: str,
+        filter_value: str,
+        date_from: datetime,
+        date_to: datetime,
+    ) -> list[dict[str, object]]:
+        """
+        Запрос сессий из нескольких таблиц с SQL LEFT JOIN.
+        Использует UNION ALL для объединения результатов из разных таблиц.
+        """
+        if filter_field not in (self._FILTER_LOGIN, self._FILTER_MAC, self._FILTER_IP):
+            raise ValueError(f'Invalid filter field: {filter_field}')
+
+        ts_from = int(date_from.timestamp())
+        ts_to = int(date_to.timestamp())
+        tables = self._get_partition_tables(date_from, date_to)
+        logger.info('Partition tables to query: {}', tables)
+
+        if not tables:
+            logger.warning('No tables found for date range')
+            return []
+
+        union_parts: list[str] = []
+        params: list[object] = []
+
+        for table_name in tables:
+            if not all(c.isalnum() or c in ('_', ':') for c in table_name):
+                logger.warning('Skipping invalid table name: {}', table_name)
+                continue
+
+            union_parts.append(f"""
+                SELECT 
+                    s.user_name,
+                    s.login,
+                    s.session_id,
+                    s.nas_ip,
+                    s.framed_ip,
+                    s.station_id,
+                    s.timestamp AS timestamp_start,
+                    s.circuit_id,
+                    st.timestamp AS timestamp_stop,
+                    st.session_time,
+                    st.input_octets,
+                    st.output_octets
+                FROM {table_name} s
+                LEFT JOIN {table_name} st ON (
+                    s.session_id = st.session_id
+                    AND st.status_type = 'Stop'
+                    AND st.timestamp BETWEEN ? AND ?
+                )
+                WHERE s.{filter_field} = ?
+                  AND s.status_type = 'Start'
+                  AND s.timestamp BETWEEN ? AND ?
+            """)
+            params.extend([ts_from, ts_to, filter_value, ts_from, ts_to])
+
+        if not union_parts:
+            logger.warning('No valid tables to query')
+            return []
+
+        sql = ' UNION ALL '.join(union_parts) + ' ORDER BY timestamp_start'
+
+        conn = self._get_connection()
+        sessions: list[dict[str, object]] = []
+
+        try:
+            logger.info(
+                'Querying sessions from {} tables with UNION ALL: {}={}',
+                len(union_parts),
+                filter_field,
+                filter_value,
+            )
+
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, params)
+                rows = cursor.fetchall()
+
+                logger.info('Found {} sessions total', len(rows))
+
+                for row in rows:
+                    session = self._row_to_session(row)
+                    sessions.append(session)
+            finally:
+                cursor.close()
+
+        except Exception as e:
+            logger.error(
+                'CRITICAL ERROR querying sessions (field={}, value={}, tables={}): {}',
+                filter_field,
+                filter_value,
+                len(union_parts),
+                e,
+                exc_info=True,
+            )
+
+        return sessions
+
+    def _get_partition_tables(
+        self,
+        date_from: datetime,
+        date_to: datetime,
+    ) -> list[str]:
+        """
+        Определяет список таблиц партиций для диапазона дат.
+
+        Логика из query_star.java (раздел 4.5):
+        - Текущий месяц → дневные таблицы o_spin_3:sb_d{DD}
+        - Прошлые месяцы → месячные таблицы spin_3_{YEAR}:sb_m{MM}
+
+        Формат имён (с ведущим нулём для однозначных чисел):
+        - o_spin_3:sb_d0{N} для дней < 10
+        - o_spin_3:sb_d{N} для дней >= 10
+        - spin_3_{YEAR}:sb_m0{N} для месяцев < 10
+        - spin_3_{YEAR}:sb_m{N} для месяцев >= 10
+        """
+        tables: list[str] = []
+        current = date_from.replace(hour=0, minute=0, second=0, microsecond=0)
+        now = datetime.now()
+
+        while current <= date_to:
+            year = current.year
+            month = current.month
+            day = current.day
+
+            if year == now.year and month == now.month:
+                table = f'o_spin_3:sb_d{day:02d}'
+                if table not in tables:
+                    tables.append(table)
+                current += timedelta(days=1)
+            else:
+                table = f'spin_3_{year}:sb_m{month:02d}'
+                if table not in tables:
+                    tables.append(table)
+                if month == 12:
+                    current = current.replace(year=year + 1, month=1, day=1)
+                else:
+                    current = current.replace(month=month + 1, day=1)
+
+            if current.year > date_to.year + 1:
+                break
+
+        return tables
+
+    @staticmethod
+    def _row_to_session(row: tuple[object, ...]) -> dict[str, object]:
+        ts_start = InformixSPINAdapter.safe_int(row[6])
+        ts_stop = InformixSPINAdapter.safe_int(row[8]) if row[8] is not None else None
+
+        return {
+            'login': InformixSPINAdapter.safe_str(row[0]),
+            'user_name': InformixSPINAdapter.safe_str(row[1]),
+            'timestamp_start': InformixSPINAdapter.timestamp_to_str(ts_start),
+            'timestamp_stop': InformixSPINAdapter.timestamp_to_str(ts_stop)
+            if ts_stop is not None
+            else None,
+            'session_time': InformixSPINAdapter.safe_int(row[9])
+            if row[9] is not None
+            else None,
+            'input_octets': InformixSPINAdapter.safe_int(row[10])
+            if row[10] is not None
+            else 0,
+            'output_octets': InformixSPINAdapter.safe_int(row[11])
+            if row[11] is not None
+            else 0,
+            'nas_ip': InformixSPINAdapter.int_to_ip(row[3]),
+            'framed_ip': InformixSPINAdapter.int_to_ip(row[4]),
+            'station_id': InformixSPINAdapter.safe_str(row[5]),
+            'circuit_id': InformixSPINAdapter.safe_str(row[7]),
+        }
+
+    @staticmethod
+    def safe_str(val: object) -> str:
+        if val is None:
+            return ''
+        if hasattr(val, 'longValue'):
+            return str(int(val.longValue()))
+        if hasattr(val, 'intValue'):
+            return str(int(val.intValue()))
+        if hasattr(val, 'longValueExact'):
+            try:
+                return str(int(val.longValueExact()))
+            except Exception:
+                return str(float(val.doubleValue()))  # type: ignore[attr-defined]
+        if hasattr(val, 'toString') and not isinstance(val, (str, int, float)):
+            return str(val.toString())
+        return str(val)
+
+    @staticmethod
+    def safe_int(val: object) -> int:
+        if val is None:
+            return 0
+        if hasattr(val, 'longValue'):
+            return int(val.longValue())
+        if hasattr(val, 'intValue'):
+            return int(val.intValue())
+        if hasattr(val, 'longValueExact'):
+            try:
+                return int(val.longValueExact())
+            except Exception:
+                return int(float(val.doubleValue()))  # type: ignore[attr-defined]
+        try:
+            return int(str(val))
+        except (ValueError, TypeError):
+            return 0
+
+    @staticmethod
+    def int_to_ip(val: object) -> str:
+        if val is None:
+            return ''
+
+        str_val = InformixSPINAdapter.safe_str(val)
+        if not str_val:
+            return ''
+
+        if '.' in str_val:
+            return str_val
+
+        try:
+            ip_int = int(str_val)
+            if 0 <= ip_int <= 4294967295:
+                return f'{(ip_int >> 24) & 255}.{(ip_int >> 16) & 255}.{(ip_int >> 8) & 255}.{ip_int & 255}'
+        except (ValueError, TypeError):
+            pass
+
+        return str_val
+
+    @staticmethod
+    def timestamp_to_str(val: object) -> str:
+        ts = InformixSPINAdapter.safe_int(val)
+        if ts == 0:
+            return ''
+        try:
+            dt = datetime.fromtimestamp(ts)
+            return dt.strftime('%d.%m.%Y %H:%M:%S')
+        except (ValueError, OSError, OverflowError):
+            return ''
+
+    @staticmethod
+    def _clean_login(login: str) -> str:
+        if not login:
+            return ''
+
+        parametr = []
+        k = 0
+        while k < len(login):
+            if login[k] in ('-', '.'):
+                k += 1
+            if k < len(login):
+                parametr.append(login[k])
+            k += 1
+
+        result = ''.join(parametr)
+
+        if '@' in result:
+            result = result.split('@')[0]
+
+        return result
+
+    @staticmethod
+    def _normalize_mac(mac_address: str) -> str:
+
+        if not mac_address:
+            return ''
+
+        cleaned = (
+            mac_address.replace(':', '')
+            .replace('-', '')
+            .replace('.', '')
+            .strip()
+            .upper()
+        )
+
+        if len(cleaned) != 12 or not all(
+            c in '0123456789ABCDEFabcdef' for c in cleaned
+        ):
+            logger.warning('Invalid MAC address format: {}', mac_address)
+
+        return cleaned
+
+    @staticmethod
+    def _ip_to_int(ip_address: str) -> int:
+
+        try:
+            return int(IPv4Address(ip_address.strip()))
+        except Exception as e:
+            logger.error('Invalid IPv4 address: {} ({})', ip_address, e)
+            raise ValueError(f'Invalid IPv4 address: {ip_address}') from e

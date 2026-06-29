@@ -1,0 +1,115 @@
+from typing import Literal, Self
+
+from pydantic import Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(
+        extra='ignore',
+        env_file='.env',
+        env_file_encoding='utf-8',
+    )
+
+    APP_HOST: str = '0.0.0.0'
+    APP_PORT: int = 8002
+    APP_RELOAD: bool = False
+    LOG_LEVEL: Literal['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'] = 'INFO'
+
+    informix_url_env: str | None = Field(default=None, validation_alias='INFORMIX_URL')
+
+    INFORMIX_HOST: str | None = None
+    INFORMIX_PORT: int | None = None
+    INFORMIX_DATABASE: str | None = None
+    INFORMIX_USER: str | None = None
+    INFORMIX_PASSWORD: str | None = None
+    INFORMIX_SERVER_NAME: str = 'informix'
+
+    INFORMIX_POOL_SIZE: int = 5
+    INFORMIX_MAX_OVERFLOW: int = 10
+    INFORMIX_POOL_RECYCLE: int = 3600
+    INFORMIX_ECHO: bool = False
+
+    MAIN_DB_HOST: str | None = None
+    MAIN_DB_PORT: int = 5432
+    MAIN_DB_NAME: str | None = None
+    MAIN_DB_USER: str | None = None
+    MAIN_DB_PASSWORD: str | None = None
+
+    NAT_API_BASE_URL: str
+    NAT_API_USER: str
+    NAT_API_TIMEOUT_SEC: float = 15.0
+
+    @model_validator(mode='after')
+    def validate_informix_config(self) -> Self:
+        if self.informix_url_env:
+            return self
+
+        missing = [
+            name
+            for name, value in {
+                'INFORMIX_HOST': self.INFORMIX_HOST,
+                'INFORMIX_PORT': self.INFORMIX_PORT,
+                'INFORMIX_DATABASE': self.INFORMIX_DATABASE,
+                'INFORMIX_USER': self.INFORMIX_USER,
+                'INFORMIX_PASSWORD': self.INFORMIX_PASSWORD,
+            }.items()
+            if not value
+        ]
+
+        if missing:
+            raise ValueError(
+                f'Informix configuration incomplete. INFORMIX_URL is not set. '
+                f'Required environment variables: {", ".join(missing)}'
+            )
+
+        return self
+
+    @model_validator(mode='after')
+    def validate_main_db_config(self) -> Self:
+        missing = [
+            name
+            for name, value in {
+                'MAIN_DB_HOST': self.MAIN_DB_HOST,
+                'MAIN_DB_NAME': self.MAIN_DB_NAME,
+                'MAIN_DB_USER': self.MAIN_DB_USER,
+                'MAIN_DB_PASSWORD': self.MAIN_DB_PASSWORD,
+            }.items()
+            if not value
+        ]
+
+        if missing:
+            raise ValueError(
+                f'Main DB configuration incomplete. '
+                f'Required environment variables: {", ".join(missing)}'
+            )
+        return self
+
+    @property
+    def INFORMIX_URL(self) -> str:
+        if self.informix_url_env:
+            return self.informix_url_env
+
+        return (
+            f'DATABASE={self.INFORMIX_DATABASE};'
+            f'HOSTNAME={self.INFORMIX_HOST};'
+            f'PORT={self.INFORMIX_PORT};'
+            f'PROTOCOL=onsoctcp;'
+            f'SERVER={self.INFORMIX_SERVER_NAME};'
+            f'UID={self.INFORMIX_USER};'
+            f'PWD={self.INFORMIX_PASSWORD};'
+        )
+
+    @property
+    def INFORMIX_CONNECTION_STRING(self) -> str:
+        return self.INFORMIX_URL
+
+    @property
+    def MAIN_DB_URL(self) -> str:
+        return (
+            f'postgresql+asyncpg://{self.MAIN_DB_USER}:{self.MAIN_DB_PASSWORD}'
+            f'@{self.MAIN_DB_HOST}:{self.MAIN_DB_PORT}/{self.MAIN_DB_NAME}'
+        )
+
+
+settings = Settings()

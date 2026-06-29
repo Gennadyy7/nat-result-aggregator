@@ -1,0 +1,53 @@
+services:
+  spin_service:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spin_backend_real
+    ports:
+      - "8004:8002"
+    env_file:
+      - ./.env.real
+    volumes:
+      - ./app/data/test_files:/app/data/test_files
+      - ./app/data/aggregated:/app/data/aggregated
+    networks:
+      - app_network
+      - nat_shared_network 
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/spin/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    restart: unless-stopped
+
+#   app_postgres:
+#     image: postgres:16-alpine
+#     container_name: spin_postgres_test
+#     environment:
+#       - POSTGRES_DB=${MAIN_DB_NAME}
+#       - POSTGRES_USER=${MAIN_DB_USER}
+#       - POSTGRES_PASSWORD=${MAIN_DB_PASSWORD}
+#     ports:
+#       - "5433:5432"  
+#     volumes:
+#       - spin_postgres_data:/var/lib/postgresql/data
+#       - ./app/scripts/init_db.sql:/docker-entrypoint-initdb.d/init_db.sql:ro
+#     healthcheck:
+#       test: ["CMD-SHELL", "pg_isready -U app_user -d app_db"]
+#       interval: 5s
+#       timeout: 5s
+#       retries: 10
+#       start_period: 10s
+#     restart: unless-stopped
+
+# volumes:
+#   spin_postgres_data:
+
+networks:
+  app_network:
+    driver: bridge
+  nat_shared_network: 
+    external: true
+    name: nat_shared_network

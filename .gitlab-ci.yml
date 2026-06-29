@@ -1,0 +1,192 @@
+stages:
+  - validate
+  - build
+  - backup
+  - deploy
+
+variables:
+  APP_IMAGE_NAME: "fastapi-keycloak-boilerplate"
+  VALIDATION_IMAGE: "validation-image:latest"
+  BACKUP_DIR: "${DEPLOY_PATH}/backups"
+  MAX_BACKUPS: "2"
+  HEALTH_CHECK_RETRIES: "10"
+  HEALTH_CHECK_DELAY: "5"
+  CI_DEBUG_TRACE: "false"
+  REMOTE_BUILD_PATH: "${DEPLOY_PATH}/build"
+  GIT_REPO_URL: "https://${DEPLOY_TOKEN_USERNAME}:${DEPLOY_TOKEN}@gitlab.datacenter.by/beltelecomdev/fastapi_keycloak_boilerplate.git"
+
+.default-rules:
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+.default-ssh-setup:
+  before_script:
+    - mkdir -p ~/.ssh && chmod 700 ~/.ssh
+    - eval $(ssh-agent -s)
+    - echo "${DEPLOY_SSH_PRIVATE_KEY}" | ssh-add -
+    - |
+      if [ -n "${SSH_KNOWN_HOSTS}" ] && [ -f "${SSH_KNOWN_HOSTS}" ]; then
+        cp "${SSH_KNOWN_HOSTS}" ~/.ssh/known_hosts
+        chmod 644 ~/.ssh/known_hosts
+      fi
+  after_script:
+    - ssh-add -D 2>/dev/null || true
+    - rm -f ~/.ssh/known_hosts 2>/dev/null || true
+
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_COMMIT_TAG
+      when: never
+
+lint-check:
+  stage: validate
+  extends: [.default-rules, .default-ssh-setup]
+  allow_failure: false
+  script:
+    - set -euo pipefail
+    - echo "=== Running Validation on Remote Server ==="
+    - |
+      ssh ${DEPLOY_USER}@${DEPLOY_SERVER_HOST} "
+        set -euo pipefail
+        mkdir -p '${REMOTE_BUILD_PATH}'
+        cd '${REMOTE_BUILD_PATH}'
+        if [ -d 'temp-validation' ]; then
+          echo 'Warning: Directory exists from previous run, removing...'
+          rm -rf 'temp-validation'
+          if [ -d 'temp-validation' ]; then
+            echo 'ERROR: Failed to remove directory'
+            exit 1
+          fi
+        fi
+        git clone '${GIT_REPO_URL}' temp-validation
+        cd temp-validation
+        git checkout '${CI_COMMIT_SHA}'
+        docker run --rm -v \$(pwd):/app -w /app ${VALIDATION_IMAGE}
+        cd '${REMOTE_BUILD_PATH}'
+        rm -rf temp-validation
+        echo 'Validation completed successfully'
+      "
+
+build-docker:
+  stage: build
+  extends: [.default-rules, .default-ssh-setup]
+  allow_failure: false
+  needs:
+    - lint-check
+  script:
+    - set -euo pipefail
+    - echo "=== Remote Docker Build ==="
+    - 'echo "Building image on target server: ${DEPLOY_SERVER_HOST}"'
+    - 'echo "Image: ${APP_IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}"'
+    - |
+      ssh ${DEPLOY_USER}@${DEPLOY_SERVER_HOST} "
+        set -euo pipefail
+        mkdir -p '${REMOTE_BUILD_PATH}'
+        cd '${REMOTE_BUILD_PATH}'
+        rm -rf '${APP_IMAGE_NAME}' 2>/dev/null || true
+        git clone '${GIT_REPO_URL}' '${APP_IMAGE_NAME}'
+        cd '${APP_IMAGE_NAME}'
+        git checkout '${CI_COMMIT_SHA}'
+        docker build -f Dockerfile.app -t '${APP_IMAGE_NAME}:${CI_COMMIT_SHORT_SHA}' -t '${APP_IMAGE_NAME}:latest' .
+        docker images '${APP_IMAGE_NAME}' | head -5
+        cd '${REMOTE_BUILD_PATH}'
+        rm -rf '${APP_IMAGE_NAME}'
+        echo 'Build completed successfully'
+      "
+
+backup-current:
+  stage: backup
+  extends: [.default-rules, .default-ssh-setup]
+  allow_failure: false
+  needs:
+    - build-docker
+  script:
+    - set -euo pipefail
+    - echo "=== Creating Backup on Target Server ==="
+    - |
+      ssh ${DEPLOY_USER}@${DEPLOY_SERVER_HOST} "
+        set -euo pipefail
+        mkdir -p '${BACKUP_DIR}'
+        TIMESTAMP=\$(date +%Y%m%d-%H%M%S)
+        CONTAINER_ID=\$(docker ps -q --filter 'ancestor=${APP_IMAGE_NAME}' 2>/dev/null || true)
+        if [ -n \"\$CONTAINER_ID\" ]; then
+          IMAGE_NAME=\$(docker inspect \"\$CONTAINER_ID\" --format '{{.Config.Image}}')
+          docker save -o \"${BACKUP_DIR}/backup-image-\${TIMESTAMP}.tar\" \"\$IMAGE_NAME\" 2>/dev/null || true
+          echo 'Image backup created'
+        else
+          echo 'No running container found, skipping image backup'
+        fi
+        if [ -f '${DEPLOY_PATH}/.env' ]; then
+          cp '${DEPLOY_PATH}/.env' '${BACKUP_DIR}/backup-env-\${TIMESTAMP}'
+          chmod 600 '${BACKUP_DIR}/backup-env-\${TIMESTAMP}'
+          echo 'Environment backup created'
+        fi
+        ls -t '${BACKUP_DIR}'/backup-image-*.tar 2>/dev/null | tail -n +\$((${MAX_BACKUPS} + 1)) | xargs -r rm -f
+        ls -t '${BACKUP_DIR}'/backup-env-* 2>/dev/null | tail -n +\$((${MAX_BACKUPS} + 1)) | xargs -r rm -f
+        echo 'Backup completed'
+        ls -lh '${BACKUP_DIR}'/
+      "
+
+deploy-production:
+  stage: deploy
+  extends: [.default-rules, .default-ssh-setup]
+  allow_failure: false
+  needs:
+    - lint-check
+    - build-docker
+    - backup-current
+  script:
+    - set -euo pipefail
+    - echo "=== Deploying to Production ==="
+    - 'echo "Target: ${DEPLOY_USER}@${DEPLOY_SERVER_HOST}:${DEPLOY_PATH}"'
+    - echo "=== Transferring Docker Compose Files ==="
+    - rsync -avz --progress docker-compose*.yml ${DEPLOY_USER}@${DEPLOY_SERVER_HOST}:${DEPLOY_PATH}/
+    - echo "=== Generating .env on Remote Server ==="
+    - |
+      ssh ${DEPLOY_USER}@${DEPLOY_SERVER_HOST} "
+        set -euo pipefail
+        cat > ${DEPLOY_PATH}/.env << EOF
+        APP_HOST=${APP_HOST}
+        APP_PORT=${APP_PORT}
+        APP_RELOAD=${APP_RELOAD}
+        LOG_LEVEL=${LOG_LEVEL}
+        KEYCLOAK_URL=${KEYCLOAK_URL}
+        KEYCLOAK_REALM=${KEYCLOAK_REALM}
+        KEYCLOAK_CLIENT_ID=${KEYCLOAK_CLIENT_ID}
+        KEYCLOAK_CLIENT_SECRET=${KEYCLOAK_CLIENT_SECRET}
+        ADMIN_ROLES=${ADMIN_ROLES}
+        KEYCLOAK_SWAGGER_BASE_URL=${KEYCLOAK_SWAGGER_BASE_URL}
+        KEYCLOAK_SWAGGER_CLIENT_ID=${KEYCLOAK_SWAGGER_CLIENT_ID}
+        EOF
+        chmod 600 ${DEPLOY_PATH}/.env
+        echo '.env generated successfully'
+      "
+    - echo "=== Deploying Container ==="
+    - |
+      ssh ${DEPLOY_USER}@${DEPLOY_SERVER_HOST} "
+        set -euo pipefail
+        cd ${DEPLOY_PATH}
+        docker compose -f docker-compose.yml -f docker-compose.app.yml down --remove-orphans 2>/dev/null || true
+        docker compose -f docker-compose.yml -f docker-compose.app.yml up -d
+        docker image prune -f --filter 'until=24h' 2>/dev/null || true
+        echo 'Services deployed successfully'
+      "
+    - echo "=== Running Health Check Verification ==="
+    - |
+      for i in \$(seq 1 ${HEALTH_CHECK_RETRIES}); do
+        STATUS=\$(curl -sf -o /dev/null -w '%{http_code}' http://${DEPLOY_SERVER_HOST}:${APP_PORT}/health 2>/dev/null || echo '000')
+        if [ "\$STATUS" = "200" ]; then
+          echo "Healthcheck PASSED (HTTP 200) after \$i attempts!"
+          exit 0
+        fi
+        echo "Attempt \$i - Status \$STATUS. Waiting ${HEALTH_CHECK_DELAY} seconds..."
+        sleep ${HEALTH_CHECK_DELAY}
+      done
+      echo "Healthcheck FAILED. Application did not respond."
+      ssh ${DEPLOY_USER}@${DEPLOY_SERVER_HOST} "docker compose -f ${DEPLOY_PATH}/docker-compose.yml -f ${DEPLOY_PATH}/docker-compose.app.yml logs --tail=50"
+      exit 1
+  environment:
+    name: "production"
+    url: "http://${DEPLOY_SERVER_HOST}:${APP_PORT}/docs"
