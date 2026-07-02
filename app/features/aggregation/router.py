@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 from pathlib import Path
 from uuid import UUID
@@ -9,6 +11,7 @@ from sqlalchemy import func, select
 from app.core.database_main import main_db_manager
 from app.models.main_service.models import NatBatch, NatIntake, NatTask
 
+from .models import AggregationTask
 from .service import AggregationService
 
 router = APIRouter(prefix='/aggregation', tags=['aggregation'])
@@ -16,6 +19,8 @@ router = APIRouter(prefix='/aggregation', tags=['aggregation'])
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIR = Path('/app/data/aggregated')
+
+_background_tasks: set[asyncio.Task[None]] = set()
 
 
 class NotifyBatchRequest(BaseModel):
@@ -126,18 +131,135 @@ async def debug_batches() -> dict[str, object]:
 
 
 @router.post('/notify')
-async def notify_batch(request: NotifyBatchRequest) -> Response:
+async def notify_batch(
+    request: NotifyBatchRequest, background_tasks: BackgroundTasks, force: bool = False
+) -> Response:
+    """
+    Принимает уведомление о готовности batch.
+
+    Возвращает 202 ACCEPTED
+    Обработка идёт в фоне
+    Клиент опрашивает GET /status/{batch_id}
+    """
     batch_id_str = str(request.batch_id)
-    logger.info(f'Received notify request for batch {batch_id_str}')
+    logger.info(f'Received notify request for batch {batch_id_str} (force={force})')
 
     async with main_db_manager.get_session() as db:
-        service = AggregationService(db, OUTPUT_DIR)
-        try:
-            result = await service.aggregate_batch(batch_id_str)
-            logger.info(f'Aggregation completed successfully: {result}')
+        existing = await db.execute(
+            select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id_str)
+        )
 
-            return Response(status_code=status.HTTP_202_ACCEPTED)
+        existing_task = existing.scalar_one_or_none()
 
-        except Exception as e:
-            logger.error(f'Aggregation failed for batch {batch_id_str}: {e}')
-            raise HTTPException(status_code=500, detail=str(e))
+        if existing_task and not force:
+            logger.warning(f'Task already exists for batch {batch_id_str}')
+            return Response(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=json.dumps(
+                    {
+                        'batch_id': batch_id_str,
+                        'status': 'already_processing',
+                        'status_url': f'/aggregation/status/{batch_id_str}',
+                        'message': 'Use ?force=true to re-run aggregation',
+                    }
+                ),
+                media_type='application/json',
+            )
+
+        if existing_task and force:
+            logger.info(
+                f'Force re-run: deleting existing task for batch {batch_id_str}'
+            )
+            await db.delete(existing_task)
+            await db.commit()
+
+    background_tasks.add_task(_run_aggregation_background, batch_id_str, OUTPUT_DIR)
+
+    return Response(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=json.dumps(
+            {
+                'batch_id': batch_id_str,
+                'status': 'accepted_for_processing',
+                'status_url': f'/aggregation/status/{batch_id_str}',
+                'message': 'Processing started. Poll status endpoint for updates.',
+            }
+        ),
+        media_type='application/json',
+    )
+
+
+async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
+    """Фоновая задача агрегации — БЕЗ долгой сессии"""
+    logger.info(f'Background aggregation started for batch {batch_id}')
+
+    service = AggregationService(None, output_dir)
+    service.batch_id = batch_id
+
+    try:
+        await service.update_task_status(batch_id, 'processing')
+
+        async def progress_callback(percent: int) -> None:
+            await service.update_task_progress(batch_id, percent)
+
+        result = await service.aggregate_batch_with_progress(
+            batch_id,
+            on_progress=progress_callback,
+        )
+
+        output_file = result.get('output_file')
+        if output_file and isinstance(output_file, str):
+
+            async def spin_callback(percent: int, matched: int | None = None) -> None:
+                await service.update_task_progress(
+                    batch_id, percent, matched=matched, prefix='spin_match:'
+                )
+
+            await service.match_with_spin3(
+                input_file=output_file,
+                batch_id=batch_id,
+                on_progress=spin_callback,
+            )
+
+        await service.finalize_task(batch_id, result)
+        logger.info(f'Background aggregation completed for batch {batch_id}')
+
+    except Exception as e:
+        logger.exception(f'Background aggregation failed for batch {batch_id}: {e}')
+        await service.fail_task(batch_id, str(e))
+
+
+@router.get('/status/{batch_id}')
+async def get_aggregation_status(batch_id: str) -> dict[str, object]:
+    async with main_db_manager.get_session() as db:
+        task = await db.execute(
+            select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
+        )
+        result = task.scalar_one_or_none()
+
+        if not result:
+            raise HTTPException(
+                status_code=404, detail=f'No task found for batch {batch_id}'
+            )
+
+        response_data: dict[str, object] = {
+            'batch_id': result.nat_batch_id,
+            'status': result.status,
+            'created_at': result.created_at.isoformat() if result.created_at else None,
+            'completed_at': result.completed_at.isoformat()
+            if result.completed_at
+            else None,
+        }
+
+        if result.progress_percent is not None:
+            response_data['progress_percent'] = result.progress_percent
+        if result.matched_count is not None:
+            response_data['matched_count'] = result.matched_count
+        if result.total_to_match is not None:
+            response_data['total_to_match'] = result.total_to_match
+        if result.output_file_path:
+            response_data['output_file'] = result.output_file_path
+        if result.error_message:
+            response_data['error'] = result.error_message
+
+        return response_data

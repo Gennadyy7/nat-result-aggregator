@@ -66,9 +66,13 @@ class MainDBManager:
                 db_url,
                 echo=settings.INFORMIX_ECHO,
                 pool_pre_ping=True,
-                pool_size=5,
-                max_overflow=10,
+                pool_size=20,
+                max_overflow=40,
                 pool_recycle=3600,
+                connect_args={
+                    'timeout': 60,
+                    'command_timeout': 120,
+                },
             )
 
             self._session_factory = async_sessionmaker(

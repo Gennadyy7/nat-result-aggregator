@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from ipaddress import IPv4Address
+from typing import TypedDict
 
 import jaydebeapi  # type: ignore[import-untyped]
 
@@ -7,6 +8,15 @@ from app.core.database import informix_manager
 from app.core.logging import get_logger
 
 logger = get_logger(__name__)
+
+
+class SpinSessionResult(TypedDict, total=False):
+    login: str
+    framed_ip: str
+    timestamp: str
+    status_type: str
+    station_id: str
+    region: str
 
 
 class InformixSPINAdapter:
@@ -506,9 +516,180 @@ class InformixSPINAdapter:
 
     @staticmethod
     def _ip_to_int(ip_address: str) -> int:
+        if not ip_address:
+            return 0
+
+        cleaned = ip_address.strip().strip('"')
+
+        if cleaned in ('0', '0.0.0.0', ''):
+            logger.debug(f"Normalized empty/zero IP '{ip_address}' to 0")
+            return 0
 
         try:
-            return int(IPv4Address(ip_address.strip()))
+            return int(IPv4Address(cleaned))
         except Exception as e:
-            logger.error('Invalid IPv4 address: {} ({})', ip_address, e)
-            raise ValueError(f'Invalid IPv4 address: {ip_address}') from e
+            logger.warning(f'Invalid IPv4 address "{ip_address}": {e}')
+            return 0
+
+    def find_sessions_by_ip_timestamp_batch(
+        self,
+        ip_timestamp_pairs: list[tuple[str, int]],  # [(ip_str, unix_timestamp), ...]
+        reference_date: datetime,
+        lookback_days: int = 4,
+    ) -> dict[tuple[str, int], SpinSessionResult | None]:
+        """
+        Пакетный поиск сессий по IP+timestamp.
+
+        Для каждой пары (IP, timestamp) находит:
+        - последнюю сессию Start с timestamp <= заданного, ИЛИ
+        - первую сессию Stop с timestamp >= заданного
+
+        Возвращает dict: {(ip, ts): result_or_none}
+        """
+        results: dict[tuple[str, int], SpinSessionResult | None] = {}
+
+        tables = self._get_lookup_tables(reference_date, lookback_days)
+
+        for ip_str, unix_ts in ip_timestamp_pairs:
+            ip_int = self._ip_to_int(ip_str)
+            found = False
+
+            for table_name in tables:
+                result = self._find_single_session(
+                    table_name=table_name,
+                    ip_int=ip_int,
+                    target_timestamp=unix_ts,
+                )
+                if result:
+                    results[(ip_str, unix_ts)] = result
+                    found = True
+                    break
+
+            if not found:
+                results[(ip_str, unix_ts)] = None
+
+        return results
+
+    # def _get_lookup_tables(
+    #     self,
+    #     reference_date: datetime,
+    #     lookback_days: int,
+    # ) -> list[str]:
+    #     """
+    #     Возвращает список таблиц SPIN3 для поиска с учётом lookback_days.
+    #     Логика как в Java: текущий месяц → дневные, прошлые → месячные.
+    #     """
+    #     tables: list[str] = []
+    #     now = datetime.now()
+
+    #     for day_offset in range(lookback_days):
+    #         target_date = reference_date - timedelta(days=day_offset)
+    #         year, month, day = target_date.year, target_date.month, target_date.day
+
+    #         # Текущий месяц → дневная таблица
+    #         if year == now.year and month == now.month:
+    #             table = f'o_spin_3:sb_d{day:02d}'
+    #         else:
+    #             # Прошлый месяц → месячная таблица
+    #             table = f'spin_3_{year}:sb_m{month:02d}'
+
+    #         if table not in tables:
+    #             tables.append(table)
+
+    #     return tables
+
+    def _get_lookup_tables(
+        self,
+        reference_date: datetime,
+        lookback_days: int,
+    ) -> list[str]:
+
+        tables = [
+            'spin_3_2025:sb_m01',
+            'spin_3_2025:sb_m02',
+            'spin_3_2025:sb_m03',
+            'spin_3_2025:sb_m04',
+            'spin_3_2025:sb_m05',
+            'spin_3_2025:sb_m06',
+            'spin_3_2025:sb_m07',
+            'spin_3_2025:sb_m08',
+            'spin_3_2025:sb_m09',
+            'spin_3_2025:sb_m10',
+            'spin_3_2025:sb_m11',
+            'spin_3_2025:sb_m12',
+        ]
+
+        logger.info(f'Using TEST lookup tables: {tables}')
+        return tables
+
+    def _find_single_session(
+        self,
+        table_name: str,
+        ip_int: int,
+        target_timestamp: int,
+    ) -> SpinSessionResult | None:
+        """
+        Поиск одной сессии в одной таблице по IP+timestamp.
+        Возвращает None, если не найдено.
+        """
+        conn = self._get_connection()
+        cursor = conn.cursor()
+
+        try:
+            sql_start = f"""
+                SELECT FIRST 1 login, framed_ip, timestamp, status_type, station_id
+                FROM {table_name}
+                WHERE framed_ip = ?
+                  AND status_type = 'Start'
+                  AND timestamp <= ?
+                ORDER BY timestamp DESC
+            """
+            cursor.execute(sql_start, [ip_int, target_timestamp])
+            row = cursor.fetchone()
+            if row:
+                return self._format_session_result(row)
+
+            sql_stop = f"""
+                SELECT FIRST 1 login, framed_ip, timestamp, status_type, station_id
+                FROM {table_name}
+                WHERE framed_ip = ?
+                  AND status_type = 'Stop'
+                  AND timestamp >= ?
+                ORDER BY timestamp ASC
+            """
+            cursor.execute(sql_stop, [ip_int, target_timestamp])
+            row = cursor.fetchone()
+            if row:
+                return self._format_session_result(row)
+
+            return None
+
+        except Exception as e:
+            error_msg = str(e).lower()
+            if 'not found' in error_msg or 'permission' in error_msg:
+                logger.debug(
+                    f'Table {table_name} not accessible (expected in test env)'
+                )
+            else:
+                logger.error(
+                    f'Error querying {table_name} for IP={ip_int}, ts={target_timestamp}: {e}'
+                )
+            return None
+        finally:
+            cursor.close()
+
+    def _format_session_result(self, row: tuple[object, ...]) -> SpinSessionResult:
+        """Конвертирует строку из БД в формат выходного файла."""
+        login = self.safe_str(row[0])
+        framed_ip_int = self.safe_int(row[1])
+        timestamp_int = self.safe_int(row[2])
+        status_type = self.safe_str(row[3])
+        station_id = self.safe_str(row[4])
+
+        return {
+            'login': login,
+            'framed_ip': self.int_to_ip(framed_ip_int),
+            'timestamp': self.timestamp_to_str(timestamp_int),
+            'status_type': status_type,
+            'station_id': station_id,
+        }

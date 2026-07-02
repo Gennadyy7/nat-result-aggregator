@@ -1,5 +1,4 @@
-<<<<<<< HEAD
-# 📦 SPIN Service 
+# 📦 SPIN Service
 
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.115.0-green.svg)](https://fastapi.tiangolo.com/)
@@ -7,7 +6,7 @@
 [![PostgreSQL](https://img.shields.io/badge/postgresql-16-336791.svg)](https://www.postgresql.org/)
 [![Informix](https://img.shields.io/badge/informix-JDBC-orange.svg)](https://www.ibm.com/products/informix)
 
-> Микросервис для работы с БД SPIN3 (Informix) и агрегации результатов NAT в CSV-формат.
+> Микросервис для работы с БД SPIN3 (Informix), агрегации результатов NAT и сопоставления их с RADIUS-сессиями.
 
 ---
 
@@ -19,15 +18,17 @@
 - [⚙️ Конфигурация](#️-конфигурация)
 - [🐳 Docker](#-docker)
 - [🔌 API Reference](#-api-reference)
-- [📄 Формат агрегации CSV](#-формат-агрегации-csv)
-- [🔄 Интеграция с основным сервисом](#-интеграция-с-основным-сервисом)
+- [🔄 Пайплайн агрегации и SPIN matching](#-пайплайн-агрегации-и-spin-matching)
+- [📈 Polling и прогресс](#-polling-и-прогресс)
+- [📄 Формат файлов](#-формат-файлов)
+- [🔗 Интеграция с основным сервисом](#-интеграция-с-основным-сервисом)
 - [🛠 Отладка](#-отладка)
 
 ---
 
 ## 🎯 Назначение
 
-**SPIN Service** выполняет две ключевые функции:
+**SPIN Service** выполняет три ключевые функции:
 
 ### 1️⃣ Доступ к БД SPIN3 (Informix)
 REST API для поиска RADIUS-сессий по:
@@ -38,14 +39,21 @@ REST API для поиска RADIUS-сессий по:
 Поддерживает партиционированные таблицы Informix (дневные `sb_d*` и месячные `sb_m*`).
 
 ### 2️⃣ Агрегация результатов NAT
-Принимает уведомления от основного сервиса, скачивает файлы результатов, объединяет их в CSV и сохраняет для дальнейшей обработки.
+Принимает уведомления от основного сервиса, скачивает файлы результатов, объединяет их в единый CSV и сохраняет для дальнейшей обработки.
+
+### 3️⃣ Сопоставление с сессиями SPIN3 (новая функциональность)
+Автоматически обогащает агрегированный NAT-файл данными из SPIN3: для каждой записи с IP+timestamp находит соответствующую RADIUS-сессию (Start/Stop) и добавляет логин пользователя, MAC-адрес оборудования и регион. Результат — итоговый файл в формате SPIN.
 
 ```mermaid
 graph LR
     A[Основной сервис] -->|POST /notify| B[SPIN Service]
-    B -->|Скачивает файлы| C[NAT API / файловая система]
-    B -->|Агрегирует| D[CSV файл]
-    B -->|202 Accepted| A
+    B -->|1. Скачивает файлы| C[NAT API]
+    B -->|2. Агрегирует| D[CSV]
+    B -->|3. SPIN matching| E[Informix SPIN3]
+    E -->|login, MAC, region| B
+    B -->|Итоговый CSV| F[Файловая система]
+    B -->|202 Accepted + status URL| A
+    A -->|GET /status/{id}| B
 ```
 
 ---
@@ -55,11 +63,9 @@ graph LR
 ### 1. Клонирование и настройка
 
 ```bash
-# Клонировать репозиторий
 git clone <repository-url>
 cd nat_result_aggregator
 
-# Создать .env.real из шаблона
 cp .env.real.example .env.real
 # Отредактировать переменные под вашу среду
 ```
@@ -67,13 +73,8 @@ cp .env.real.example .env.real
 ### 2. Запуск через Docker Compose
 
 ```bash
-# Сборка и запуск в фоне
 docker compose -f docker-compose.real.yml --env-file .env.real up -d --build
-
-# Проверить статус
 docker compose ps
-
-# Просмотр логов
 docker compose logs -f spin_service
 ```
 
@@ -82,28 +83,29 @@ docker compose logs -f spin_service
 ```bash
 # Health check
 curl http://localhost:8004/spin/health
-# Ответ: {"status":"ok","database":"connected"}
+# → {"status":"ok","database":"connected"}
 
 # Проверка подключения к БД основного сервиса
 curl http://localhost:8004/aggregation/debug/main-db
 ```
 
-### 4. Тестовая агрегация
+### 4. Тестовая агрегация с SPIN matching
 
 ```bash
-# Создать тестовые файлы
-mkdir -p ./app/data/test_files
-echo 'start/2026-02-07 16:06:27;"100.123.9.191";"37.214.67.192";42980;2886;"159.138.88.58";5223;"7"' > ./app/data/test_files/file1.csv
-
-# Вставить тестовые данные в БД (см. раздел "Отладка")
-
-# Запустить агрегацию вручную
+# 1. Запустить агрегацию
 curl -X POST http://localhost:8004/aggregation/notify \
   -H "Content-Type: application/json" \
   -d '{"batch_id": "22222222-2222-2222-2222-222222222222"}'
+# → 202 Accepted
 
-# Проверить результат
-cat ./app/data/aggregated/aggregated_*.csv
+# 2. Опросить статус (polling каждые 5 сек)
+curl http://localhost:8004/aggregation/status/22222222-2222-2222-2222-222222222222
+# → {"status":"processing","progress_percent":79,"matched_count":2100,...}
+# → ...
+# → {"status":"completed","progress_percent":100,"output_file":"/app/data/aggregated/..._spin_matched.csv",...}
+
+# 3. Проверить результат
+cat ./app/data/aggregated/*_spin_matched.csv
 ```
 
 ---
@@ -111,19 +113,21 @@ cat ./app/data/aggregated/aggregated_*.csv
 ## 🏗 Архитектура
 
 ```
-┌─────────────────────────────────────────────────────────┐
-│                    SPIN Service                          │
-│  ┌─────────────────┐  ┌─────────────────┐              │
-│  │  Informix Adapter│  │ Aggregation    │              │
-│  │  (SPIN3 БД)     │  │ Module         │              │
-│  └─────────────────┘  └─────────────────┘              │
-│           │                    │                        │
-│           ▼                    ▼                        │
-│  ┌─────────────────┐  ┌─────────────────┐              │
-│  │ Informix JDBC   │  │ PostgreSQL     │              │
-│  │ (jaydebeapi)    │  │ (asyncpg)      │              │
-│  └─────────────────┘  └─────────────────┘              │
-└─────────────────────────────────────────────────────────┘
+┌─────────────────────────────────────────────────────────────────┐
+│                        SPIN Service                              │
+│  ┌─────────────────────┐  ┌──────────────────────────────────┐ │
+│  │ Informix Adapter    │  │ Aggregation Module               │ │
+│  │ • 4 режима поиска   │  │ • Download → Aggregate → Match   │ │
+│  │ • SPIN3 matching    │  │ • BackgroundTasks + polling      │ │
+│  └─────────────────────┘  └──────────────────────────────────┘ │
+│           │                            │                         │
+│           ▼                            ▼                         │
+│  ┌─────────────────────┐  ┌──────────────────────────────────┐ │
+│  │ Informix JDBC       │  │ PostgreSQL (asyncpg)             │ │
+│  │ (jaydebeapi)        │  │ • aggregation_tasks              │ │
+│  │                     │  │ • progress tracking              │ │
+│  └─────────────────────┘  └──────────────────────────────────┘ │
+└─────────────────────────────────────────────────────────────────┘
                               │
          ┌────────────────────┼────────────────────┐
          ▼                    ▼                    ▼
@@ -138,39 +142,39 @@ cat ./app/data/aggregated/aggregated_*.csv
 ```
 nat_result_aggregator/
 ├── app/
-│   ├── main.py                 # Точка входа FastAPI
+│   ├── main.py                  # Точка входа FastAPI
 │   ├── core/
-│   │   ├── config.py          # Настройки (pydantic-settings)
-│   │   ├── database.py        # Менеджер Informix (jaydebeapi)
-│   │   ├── database_main.py   # Менеджер PostgreSQL (asyncpg)
-│   │   └── logging.py         # Настройка логирования
+│   │   ├── config.py            # Настройки (pydantic-settings)
+│   │   ├── database.py          # Менеджер Informix (jaydebeapi)
+│   │   ├── database_main.py     # Менеджер PostgreSQL (asyncpg)
+│   │   └── logging.py           # Настройка логирования
 │   ├── adapters/
-│   │   └── informix_adapter.py # Адаптер для SPIN3 (4 режима поиска)
+│   │   └── informix_adapter.py  # Адаптер для SPIN3 (4 режима + batch matching)
 │   ├── features/
-│   │   ├── spin/              # Эндпоинты для работы с Informix
+│   │   ├── spin/                # Эндпоинты для работы с Informix
 │   │   │   ├── router.py
 │   │   │   ├── service.py
 │   │   │   └── schemas.py
-│   │   └── aggregation/       # Модуль агрегации NAT-файлов
-│   │       ├── router.py
-│   │       ├── service.py
-│   │       ├── aggregator.py  # Логика CSV-агрегации
-│   │       ├── client.py      # HTTP-клиент для скачивания файлов
-│   │       └── models.py      # SQLAlchemy модель aggregation_tasks
+│   │   └── aggregation/         # Модуль агрегации и SPIN matching
+│   │       ├── router.py        # /notify, /status/{id}, /trigger
+│   │       ├── service.py       # AggregationService
+│   │       ├── aggregator.py    # CSV-агрегация
+│   │       ├── client.py        # HTTP-клиент для NAT API
+│   │       └── models.py        # SQLAlchemy модель AggregationTask
 │   └── models/
-│       └── main_service/      # Модели БД основного сервиса
-│           ├── models.py      # NatIntake, NatBatch, NatTask
-│           └── constants.py   # Enum: NatTaskStatus, InputColumnName
+│       └── main_service/        # Модели БД основного сервиса
+│           ├── models.py        # NatIntake, NatBatch, NatTask
+│           └── constants.py     # Enum: NatTaskStatus, InputColumnName
 ├── scripts/
-│   └── init_db.sql            # Схема БД для основного сервиса
+│   └── init_db.sql              # Схема БД (включая aggregation_tasks)
 ├── app/data/
-│   ├── test_files/            # Входные тестовые файлы (монтируется)
-│   └── aggregated/            # Выходные CSV-файлы (монтируется)
-├── .env.real                  # Переменные окружения
-├── docker-compose.real.yml    # Конфигурация Docker
-├── Dockerfile                 # Multi-stage сборка
-├── pyproject.toml             # Зависимости Python (Poetry)
-└── README.md                  # Эта документация
+│   ├── test_files/              # Входные тестовые файлы
+│   └── aggregated/              # Выходные CSV-файлы
+├── .env.real                    # Переменные окружения
+├── docker-compose.real.yml      # Конфигурация Docker
+├── Dockerfile                   # Multi-stage сборка
+├── pyproject.toml               # Зависимости Python (Poetry)
+└── README.md                    # Эта документация
 ```
 
 ---
@@ -337,7 +341,7 @@ GET /spin/sessions/login_inf?login=user@example.com&date_from=2026-01-01T00:00:0
 
 ### 📊 Агрегация NAT-файлов
 
-#### Уведомление о готовности batch'а (вызывается основным сервисом)
+#### Уведомление о готовности batch'а (основной эндпоинт)
 ```http
 POST /aggregation/notify
 Content-Type: application/json
@@ -347,16 +351,62 @@ Content-Type: application/json
 }
 ```
 
-**Логика работы:**
-1. Сервис находит `NatBatch` по `batch_id`
-2. Получает все `NatTask` со `status = 30` (COMPLETED)
-3. Скачивает файлы по `file_url` через `NATClient`
-4. Агрегирует содержимое в CSV через `ResultAggregator`
-5. Сохраняет файл в `/app/data/aggregated/`
-6. Обновляет запись в `aggregation_tasks`
-7. Возвращает `202 Accepted`
+**Параметры query:**
+| Параметр | Тип | Описание |
+|----------|-----|----------|
+| `force` | `bool` | Если `true` — удаляет старую задачу и запускает заново (default: `false`) |
 
-**Ответ:** `202 Accepted` (при успехе) | `500 Internal Server Error` (при ошибке)
+**Ответ:** `202 Accepted`
+```json
+{
+  "batch_id": "22222222-2222-2222-2222-222222222222",
+  "status": "accepted_for_processing",
+  "status_url": "/aggregation/status/22222222-2222-2222-2222-222222222222",
+  "message": "Processing started. Poll status endpoint for updates."
+}
+```
+
+**Логика работы (асинхронная):**
+1. Создаёт запись в `aggregation_tasks` со статусом `processing`
+2. Возвращает `202 Accepted` **сразу** (без ожидания завершения)
+3. В фоновой задаче (`BackgroundTasks`):
+   - Находит `NatBatch` по `batch_id`
+   - Получает все `NatTask` со `status = 30` (COMPLETED)
+   - Скачивает файлы по `file_url` через `NATClient`
+   - Агрегирует содержимое в CSV через `ResultAggregator`
+   - **Запускает SPIN matching** — сопоставляет IP+timestamp с сессиями Informix
+   - Сохраняет итоговый файл `*_spin_matched.csv` в `/app/data/aggregated/`
+   - Обновляет статус в `aggregation_tasks` → `completed`
+
+---
+
+#### Polling статуса задачи (НОВЫЙ эндпоинт)
+```http
+GET /aggregation/status/{batch_id}
+```
+
+**Ответ:**
+```json
+{
+  "batch_id": "22222222-2222-2222-2222-222222222222",
+  "status": "processing",
+  "progress_percent": 79,
+  "matched_count": 2100,
+  "total_to_match": 3552,
+  "created_at": "2026-07-02T08:30:46.123456",
+  "completed_at": null
+}
+```
+
+**Возможные статусы:**
+| Статус | Описание |
+|--------|----------|
+| `pending` | Задача создана, но ещё не запущена |
+| `processing` | Идёт обработка (агрегация или SPIN matching) |
+| `completed` | Обработка завершена успешно, доступен `output_file` |
+| `failed` | Произошла ошибка, см. `error_message` |
+
+**Коды:** `200 OK` | `404 Not Found`
 
 ---
 
@@ -383,9 +433,137 @@ POST /aggregation/trigger/{batch_id}
 
 ---
 
-## 📄 Формат агрегации CSV
+## 🔄 Пайплайн агрегации и SPIN matching
 
-### Входные файлы
+### Общая схема
+
+```mermaid
+sequenceDiagram
+    participant Client as Основной сервис
+    participant API as /notify endpoint
+    participant BG as Background Task
+    participant NAT as NAT API
+    participant PG as PostgreSQL
+    participant IFX as Informix SPIN3
+
+    Client->>API: POST /aggregation/notify {batch_id}
+    API->>PG: Создать AggregationTask (processing)
+    API-->>Client: 202 Accepted + status_url
+    
+    par Фоновая обработка
+        BG->>NAT: Скачать файлы (file_url)
+        NAT-->>BG: CSV content
+        BG->>BG: Агрегация → aggregated_*.csv
+        BG->>PG: Обновить прогресс (30-70%)
+        
+        loop Для каждой записи (батчами по 100)
+            BG->>IFX: SELECT FIRST 1 ... WHERE framed_ip=? AND timestamp<=?
+            IFX-->>BG: login, MAC, timestamp
+            BG->>PG: Обновить matched_count (70-100%)
+        end
+        
+        BG->>BG: Записать *_spin_matched.csv
+        BG->>PG: Обновить статус → completed
+    end
+    
+    loop Polling
+        Client->>API: GET /status/{batch_id}
+        API->>PG: SELECT AggregationTask
+        API-->>Client: {status, progress_percent, matched_count, ...}
+    end
+```
+
+### Логика SPIN matching
+
+Для каждой записи из агрегированного NAT-файла (IP + timestamp):
+
+1. **Конвертация IP** из строки (`100.112.24.162`) в число (`1686055862`)
+2. **Конвертация timestamp** из `YYYY-MM-DD HH:MM:SS` в Unix-время
+3. **Поиск в Informix** по партиционированным таблицам:
+   - Сначала ищем **последнюю Start-сессию** с `timestamp <= target_timestamp`
+   - Если не найдено — ищем **первую Stop-сессию** с `timestamp >= target_timestamp`
+4. **Извлечение данных**: `login`, `framed_ip`, `timestamp`, `status_type`, `station_id`
+5. **Сохранение региона** из исходной NAT-строки (не из SPIN!)
+6. **Запись в итоговый файл** в формате SPIN
+
+### Обработка edge-cases
+
+| Ситуация | Поведение |
+|----------|-----------|
+| IP = `"0"` или пустой | Нормализуется в `0`, запись пропускается в выходном файле |
+| Сессия не найдена в SPIN3 | Запись пропускается (не попадает в `*_spin_matched.csv`) |
+| Несколько сессий для одного IP | Возвращается ближайшая по времени (Start ≤ ts или Stop ≥ ts) |
+| Ошибка подключения к Informix | Задача помечается как `failed`, `error_message` содержит детали |
+
+---
+
+## 📈 Polling и прогресс
+
+### Рекомендации по опросу
+
+| Этап обработки | Интервал опроса |
+|----------------|-----------------|
+| Сразу после `/notify` | 2-5 сек |
+| Во время агрегации (быстро) | 5-10 сек |
+| Во время SPIN matching (5-10 мин) | 10-30 сек |
+| После `completed` / `failed` | Остановить polling |
+
+### Пример скрипта polling (PowerShell)
+
+```powershell
+$batchId = "22222222-2222-2222-2222-222222222222"
+
+while ($true) {
+    $resp = curl -s -m 10 "http://localhost:8004/aggregation/status/$batchId" | ConvertFrom-Json
+    
+    $color = switch ($resp.status) {
+        'completed' { 'Green' }
+        'failed'    { 'Red' }
+        default     { 'Yellow' }
+    }
+    
+    Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $($resp.status) | Progress: $($resp.progress_percent)% | Matched: $($resp.matched_count)/$($resp.total_to_match)" -ForegroundColor $color
+    
+    if ($resp.status -in @('completed', 'failed')) { 
+        if ($resp.output_file) { Write-Host "📁 Output: $($resp.output_file)" -ForegroundColor Cyan }
+        if ($resp.error)       { Write-Host "❌ Error: $($resp.error)" -ForegroundColor Red }
+        break 
+    }
+    
+    Start-Sleep -Seconds 10
+}
+```
+
+### Пример скрипта polling (Bash)
+
+```bash
+BATCH_ID="22222222-2222-2222-2222-222222222222"
+
+while true; do
+    STATUS=$(curl -s "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.status')
+    PROGRESS=$(curl -s "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.progress_percent')
+    MATCHED=$(curl -s "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.matched_count')
+    
+    echo "[$(date '+%H:%M:%S')] Status: $STATUS | Progress: $PROGRESS% | Matched: $MATCHED"
+    
+    if [[ "$STATUS" == "completed" || "$STATUS" == "failed" ]]; then
+        break
+    fi
+    
+    sleep 10
+done
+```
+
+### Частота обновления прогресса
+
+Прогресс обновляется **редко** (каждые ~1000 записей во время SPIN matching) — это компромисс между актуальностью данных и нагрузкой на PostgreSQL. Значения в `/status` могут «прыгать»: `70% → 79% → 87% → 96% → 100%`.
+
+---
+
+## 📄 Формат файлов
+
+### Входные файлы (от NAT API)
+
 Поддерживаются два формата:
 
 #### 8-полевой формат (реальные данные NAT API)
@@ -400,28 +578,50 @@ date_from;date_to;internal_ip;external_ip;resource_ip;region
 start/19.05.2026 00:00:00;19.05.2026 23:59:59;10.20.30.41;178.124.10.56;1.1.1.1;"1"
 ```
 
+### Промежуточный агрегированный файл
+
+Создаётся после скачивания и объединения всех файлов batch'а:
+- Имя: `aggregated_{batch_id}_{timestamp}.csv`
+- Кодировка: `UTF-8 with BOM` (`utf-8-sig`)
+- Без заголовка
+- Все поля очищены от кавычек, префиксов `start/` / `START/`
+
+### Итоговый файл SPIN matching (НОВЫЙ)
+
+Создаётся после сопоставления с Informix SPIN3:
+- Имя: `aggregated_{batch_id}_{timestamp}_spin_matched.csv`
+- Кодировка: `CP1251` (для совместимости с legacy-системами)
+- Формат: `login;framed_ip;timestamp;status_type;station_id;region;`
+
+**Пример:**
+```csv
+220101630290003@beltel.by;100.112.24.162;08.05.2026 23:03:47;Start;F063F9A0644E;6;
+220100229060004@beltel.by;100.113.105.181;07.05.2026 15:59:53;Start;B8DD71DAD1B6;6;
+```
+
+| Поле | Источник |
+|------|----------|
+| `login` | SPIN3: `login` из Start/Stop-сессии |
+| `framed_ip` | SPIN3: конвертированный из integer в `x.x.x.x` |
+| `timestamp` | SPIN3: `DD.MM.YYYY HH:MM:SS` |
+| `status_type` | SPIN3: `Start` или `Stop` |
+| `station_id` | SPIN3: MAC-адрес оборудования |
+| `region` | **NAT-файл**: последний столбец исходной строки |
+
 ### Правила обработки
 
 | Правило | Описание |
 |---------|----------|
 | ✅ Удаление префиксов | `start/` / `START/` удаляются из начала строки |
-| ✅ Очистка кавычек | Окружающие кавычки с полей удаляются (чтобы `csv.writer` не дублировал) |
+| ✅ Очистка кавычек | Окружающие кавычки с полей удаляются |
 | ✅ Замена пустых IP | Пустые IP-поля заменяются на `"0"` |
 | ✅ Сохранение всех полей | Все поля (6 или 8) сохраняются без обрезки |
-| ✅ Без заголовка | В выходном файле **нет заголовка** (по требованию) |
-
-### Выходной файл
-```csv
-2026-02-07 16:06:27;100.123.9.191;37.214.67.192;42980;2886;159.138.88.58;5223;7
-2026-02-07 16:06:36;100.123.9.191;37.214.67.192;41138;8644;194.158.198.22;443;7
-19.05.2026 00:00:00;19.05.2026 23:59:59;10.20.30.41;178.124.10.56;1.1.1.1;1
-```
-
-> **Кодировка:** `UTF-8 with BOM` (`utf-8-sig`) — корректное открытие в Excel с кириллицей.
+| ✅ Без заголовка | В выходных файлах **нет заголовка** |
+| ✅ Graceful fallback | Неверные IP (`"0"`, пустые) не прерывают обработку |
 
 ---
 
-## 🔄 Интеграция с основным сервисом
+## 🔗 Интеграция с основным сервисом
 
 ### Автоматический запуск агрегации
 
@@ -434,19 +634,39 @@ sequenceDiagram
     Main->>Main: Создаёт NatBatch (notified_at=NULL)
     Worker->>Main: Опрос БД: WHERE notified_at IS NULL
     Worker->>SPIN: POST /aggregation/notify {batch_id}
-    SPIN->>SPIN: Агрегирует файлы → CSV
-    SPIN->>Worker: 202 Accepted
+    SPIN-->>Worker: 202 Accepted + status_url
+    
     Worker->>Main: UPDATE nat_batches SET notified_at=NOW()
+    
+    loop Polling
+        Worker->>SPIN: GET /aggregation/status/{batch_id}
+        SPIN-->>Worker: {status, progress_percent, output_file}
+    end
+    
+    Worker->>Worker: Скачивает итоговый файл по output_file
+    Worker->>Main: Сохраняет результат
 ```
 
 ### Защита от повторной обработки
 
 - Поле `NatBatch.notified_at` заполняется после успешного `202`
 - Воркер больше не найдёт этот batch в выборке `WHERE notified_at IS NULL`
-- Для повторного теста: 
+- Для повторного теста:
   ```sql
   UPDATE nat_batches SET notified_at = NULL WHERE id = '...';
   ```
+
+### Принудительный перезапуск (force re-run)
+
+Если нужно запустить агрегацию заново для уже обработанного batch'а:
+
+```bash
+curl -X POST "http://localhost:8004/aggregation/notify?force=true" \
+  -H "Content-Type: application/json" \
+  -d '{"batch_id": "22222222-2222-2222-2222-222222222222"}'
+```
+
+Параметр `force=true` удаляет старую запись в `aggregation_tasks` и запускает обработку с нуля.
 
 ---
 
@@ -467,107 +687,57 @@ curl http://localhost:8004/test-files/file1.csv
 # Посмотреть агрегированный файл
 cat ./app/data/aggregated/aggregated_*.csv
 
+# Посмотреть итоговый SPIN-файл
+cat ./app/data/aggregated/*_spin_matched.csv
+
 # Логи сервиса
 docker logs -f spin_backend_real
 
 # Подключиться к PostgreSQL основного сервиса
 docker exec -it app_db psql -U app_user -d app_db
 
+# Проверить статус задач агрегации
+docker exec -it app_db psql -U app_user -d app_db -c \
+  "SELECT nat_batch_id, status, progress_percent, matched_count, output_file_path FROM aggregation_tasks ORDER BY created_at DESC LIMIT 10;"
+
 # Проверить, что batch уже обработан
-docker exec -it app_db psql -U app_user -d app_db -c "SELECT id, notified_at FROM nat_batches;"
-```
-=======
-# nat-result-aggregator
-
-
-
-## Getting started
-
-To make it easy for you to get started with GitLab, here's a list of recommended next steps.
-
-Already a pro? Just edit this README.md and make it your own. Want to make it easy? [Use the template at the bottom](#editing-this-readme)!
-
-## Add your files
-
-- [ ] [Create](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#create-a-file) or [upload](https://docs.gitlab.com/ee/user/project/repository/web_editor.html#upload-a-file) files
-- [ ] [Add files using the command line](https://docs.gitlab.com/topics/git/add_files/#add-files-to-a-git-repository) or push an existing Git repository with the following command:
-
-```
-cd existing_repo
-git remote add origin https://gitlab.datacenter.by/gichan_ar/nat-result-aggregator.git
-git branch -M main
-git push -uf origin main
+docker exec -it app_db psql -U app_user -d app_db -c \
+  "SELECT id, notified_at FROM nat_batches;"
 ```
 
-## Integrate with your tools
+### Типичные проблемы и решения
 
-- [ ] [Set up project integrations](https://gitlab.datacenter.by/gichan_ar/nat-result-aggregator/-/settings/integrations)
+| Проблема | Возможная причина | Решение |
+|----------|-------------------|---------|
+| `/status` отвечает медленно или с `TimeoutError` | Пул соединений PostgreSQL исчерпан | Увеличить `pool_size` и `max_overflow` в `database_main.py` |
+| `Invalid IPv4 address: 0` в логах | В NAT-файле есть записи с пустым IP | Уже исправлено — IP нормализуется в `0` и пропускается |
+| `matched_count = 0` | В тестовой БД SPIN3 нет сессий для этих IP | Проверить `Using TEST lookup tables` в логах |
+| Статус `processing` завис | Фоновая задача упала без обновления статуса | Перезапустить с `?force=true` |
+| `Database (spin_3_2025) not found` | Нет прав на кросс-базовые запросы в Informix | Проверить `INFORMIX_DATABASE` в `.env` |
 
-## Collaborate with your team
+### Пересоздание таблицы `aggregation_tasks`
 
-- [ ] [Invite team members and collaborators](https://docs.gitlab.com/ee/user/project/members/)
-- [ ] [Create a new merge request](https://docs.gitlab.com/ee/user/project/merge_requests/creating_merge_requests.html)
-- [ ] [Automatically close issues from merge requests](https://docs.gitlab.com/ee/user/project/issues/managing_issues.html#closing-issues-automatically)
-- [ ] [Enable merge request approvals](https://docs.gitlab.com/ee/user/project/merge_requests/approvals/)
-- [ ] [Set auto-merge](https://docs.gitlab.com/user/project/merge_requests/auto_merge/)
+Если нужно пересоздать таблицу с новыми полями:
 
-## Test and Deploy
+```bash
+docker exec -it app_db psql -U app_user -d app_db << 'EOF'
+DROP TABLE IF EXISTS aggregation_tasks CASCADE;
+CREATE TABLE aggregation_tasks (
+    id SERIAL PRIMARY KEY,
+    nat_batch_id VARCHAR(255) NOT NULL UNIQUE,
+    status VARCHAR(32) DEFAULT 'pending',
+    created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+    completed_at TIMESTAMP WITH TIME ZONE,
+    output_file_path VARCHAR(512),
+    total_lines INTEGER DEFAULT 0,
+    error_message TEXT,
+    progress_percent INTEGER,
+    matched_count INTEGER DEFAULT 0,
+    total_to_match INTEGER
+);
+CREATE INDEX ix_agg_tasks_batch_id ON aggregation_tasks(nat_batch_id);
+CREATE INDEX ix_agg_tasks_status ON aggregation_tasks(status);
+EOF
+```
 
-Use the built-in continuous integration in GitLab.
-
-- [ ] [Get started with GitLab CI/CD](https://docs.gitlab.com/ee/ci/quick_start/)
-- [ ] [Analyze your code for known vulnerabilities with Static Application Security Testing (SAST)](https://docs.gitlab.com/ee/user/application_security/sast/)
-- [ ] [Deploy to Kubernetes, Amazon EC2, or Amazon ECS using Auto Deploy](https://docs.gitlab.com/ee/topics/autodevops/requirements.html)
-- [ ] [Use pull-based deployments for improved Kubernetes management](https://docs.gitlab.com/ee/user/clusters/agent/)
-- [ ] [Set up protected environments](https://docs.gitlab.com/ee/ci/environments/protected_environments.html)
-
-***
-
-# Editing this README
-
-When you're ready to make this README your own, just edit this file and use the handy template below (or feel free to structure it however you want - this is just a starting point!). Thanks to [makeareadme.com](https://www.makeareadme.com/) for this template.
-
-## Suggestions for a good README
-
-Every project is different, so consider which of these sections apply to yours. The sections used in the template are suggestions for most open source projects. Also keep in mind that while a README can be too long and detailed, too long is better than too short. If you think your README is too long, consider utilizing another form of documentation rather than cutting out information.
-
-## Name
-Choose a self-explaining name for your project.
-
-## Description
-Let people know what your project can do specifically. Provide context and add a link to any reference visitors might be unfamiliar with. A list of Features or a Background subsection can also be added here. If there are alternatives to your project, this is a good place to list differentiating factors.
-
-## Badges
-On some READMEs, you may see small images that convey metadata, such as whether or not all the tests are passing for the project. You can use Shields to add some to your README. Many services also have instructions for adding a badge.
-
-## Visuals
-Depending on what you are making, it can be a good idea to include screenshots or even a video (you'll frequently see GIFs rather than actual videos). Tools like ttygif can help, but check out Asciinema for a more sophisticated method.
-
-## Installation
-Within a particular ecosystem, there may be a common way of installing things, such as using Yarn, NuGet, or Homebrew. However, consider the possibility that whoever is reading your README is a novice and would like more guidance. Listing specific steps helps remove ambiguity and gets people to using your project as quickly as possible. If it only runs in a specific context like a particular programming language version or operating system or has dependencies that have to be installed manually, also add a Requirements subsection.
-
-## Usage
-Use examples liberally, and show the expected output if you can. It's helpful to have inline the smallest example of usage that you can demonstrate, while providing links to more sophisticated examples if they are too long to reasonably include in the README.
-
-## Support
-Tell people where they can go to for help. It can be any combination of an issue tracker, a chat room, an email address, etc.
-
-## Roadmap
-If you have ideas for releases in the future, it is a good idea to list them in the README.
-
-## Contributing
-State if you are open to contributions and what your requirements are for accepting them.
-
-For people who want to make changes to your project, it's helpful to have some documentation on how to get started. Perhaps there is a script that they should run or some environment variables that they need to set. Make these steps explicit. These instructions could also be useful to your future self.
-
-You can also document commands to lint the code or run tests. These steps help to ensure high code quality and reduce the likelihood that the changes inadvertently break something. Having instructions for running tests is especially helpful if it requires external setup, such as starting a Selenium server for testing in a browser.
-
-## Authors and acknowledgment
-Show your appreciation to those who have contributed to the project.
-
-## License
-For open source projects, say how it is licensed.
-
-## Project status
-If you have run out of energy or time for your project, put a note at the top of the README saying that development has slowed down or stopped completely. Someone may choose to fork your project or volunteer to step in as a maintainer or owner, allowing your project to keep going. You can also make an explicit request for maintainers.
->>>>>>> 2fb134ae16c5b0376390e6d81cf57b10e9520b85
+---

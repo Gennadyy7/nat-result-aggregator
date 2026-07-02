@@ -1,3 +1,4 @@
+from collections.abc import Awaitable, Callable
 import csv
 from datetime import datetime
 from pathlib import Path
@@ -12,12 +13,15 @@ IP_FIELD_INDICES_6 = (2, 3, 4)
 
 
 class ResultAggregator:
-    def __init__(self, output_dir: Path):
+    def __init__(self, output_dir: Path) -> None:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
     async def aggregate_files(
-        self, batch_id: str, file_contents: list[bytes]
+        self,
+        batch_id: str,
+        file_contents: list[bytes],
+        on_progress: Callable[[int], Awaitable[None]] | None = None,
     ) -> dict[str, object]:
         logger.info(f'Starting aggregation for batch {batch_id}')
 
@@ -27,6 +31,7 @@ class ResultAggregator:
 
         total_lines = 0
         processed_lines = 0
+        total_files = len(file_contents)
 
         with open(output_path, 'w', encoding='utf-8-sig', newline='') as outfile:
             writer = csv.writer(
@@ -49,6 +54,10 @@ class ResultAggregator:
                     if corrected_row is not None:
                         writer.writerow(corrected_row)
                         processed_lines += 1
+
+                if on_progress:
+                    percent = int((i + 1) / total_files * 100)
+                    await on_progress(percent)
 
         file_size = output_path.stat().st_size
 
