@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import Awaitable, Callable
 import csv
 from datetime import datetime
@@ -19,6 +20,9 @@ from .client import NATClient
 from .models import AggregationTask
 
 logger = get_logger(__name__)
+
+MAX_SPIN_TRANSFER_RETRIES = 3
+SPIN_TRANSFER_RETRY_DELAY_SEC = 60
 
 
 class AggregationService:
@@ -99,6 +103,7 @@ class AggregationService:
                     'files_count': len(all_file_urls),
                     'failed_downloads': failed_downloads,
                     'output_file': stats['output_path'],
+                    'split_output_paths': stats.get('split_output_paths'),
                     'total_lines': stats['processed_lines'],
                 }
 
@@ -153,6 +158,37 @@ class AggregationService:
                 )
                 await db.commit()
 
+    async def register_spin_transfer(
+        self, batch_id: str, success: bool, error: str | None = None
+    ) -> None:
+        """Регистрирует факт передачи данных в СУБД SPIN3."""
+        status = 'transferred_to_spin3' if success else 'spin3_transfer_failed'
+        error_msg = error if error else None
+
+        update_data = {'status': status}
+        if error_msg:
+            update_data['error_message'] = error_msg
+
+        if self.db is not None:
+            await self.db.execute(
+                update(AggregationTask)
+                .where(AggregationTask.nat_batch_id == batch_id)
+                .values(**update_data)
+            )
+        else:
+            async with main_db_manager.get_session() as db:
+                await db.execute(
+                    update(AggregationTask)
+                    .where(AggregationTask.nat_batch_id == batch_id)
+                    .values(**update_data)
+                )
+                await db.commit()
+
+        logger.info(
+            f'Registered SPIN3 transfer for batch {batch_id}: {status}'
+            + (f' (error: {error})' if error else '')
+        )
+
     async def aggregate_batch_with_progress(
         self,
         batch_id: str,
@@ -199,6 +235,7 @@ class AggregationService:
                 'status': 'success',
                 'batch_id': batch_id,
                 'output_file': stats['output_path'],
+                'split_output_paths': stats.get('split_output_paths'),
                 'total_lines': stats['processed_lines'],
             }
 
@@ -249,25 +286,46 @@ class AggregationService:
         results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]] = {}
         batch_size = 100
 
-        for i in range(0, len(rows_with_region), batch_size):
-            batch_pairs = [
-                (ip, ts) for ip, ts, _ in rows_with_region[i : i + batch_size]
-            ]
+        for attempt in range(MAX_SPIN_TRANSFER_RETRIES):
+            try:
+                for i in range(0, len(rows_with_region), batch_size):
+                    batch_pairs = [
+                        (ip, ts) for ip, ts, _ in rows_with_region[i : i + batch_size]
+                    ]
 
-            batch_results = adapter.find_sessions_by_ip_timestamp_batch(
-                ip_timestamp_pairs=batch_pairs,
-                reference_date=reference_date,
-                lookback_days=4,
-            )
+                    batch_results = adapter.find_sessions_by_ip_timestamp_batch(
+                        ip_timestamp_pairs=batch_pairs,
+                        reference_date=reference_date,
+                        lookback_days=4,
+                    )
 
-            for key, session in batch_results.items():
-                region = ip_ts_region_map.get(key, '6')
-                results[key] = (session, region)
+                    for key, session in batch_results.items():
+                        region = ip_ts_region_map.get(key, '6')
+                        results[key] = (session, region)
 
-            if on_progress and i % (batch_size * 10) == 0:
-                percent = 70 + int((i + len(batch_pairs)) / total * 30)
-                matched = len([r for r, _ in results.values() if r])
-                await on_progress(percent, matched)
+                    if on_progress and i % (batch_size * 10) == 0:
+                        percent = 70 + int((i + len(batch_pairs)) / total * 30)
+                        matched = len([r for r, _ in results.values() if r])
+                        await on_progress(percent, matched)
+
+                break
+
+            except Exception as e:
+                logger.warning(
+                    f'SPIN3 matching attempt {attempt + 1}/{MAX_SPIN_TRANSFER_RETRIES} failed: {e}'
+                )
+                if attempt < MAX_SPIN_TRANSFER_RETRIES - 1:
+                    logger.info(
+                        f'Retrying in {SPIN_TRANSFER_RETRY_DELAY_SEC} seconds...'
+                    )
+                    await asyncio.sleep(SPIN_TRANSFER_RETRY_DELAY_SEC)
+                else:
+                    error_msg = f'Failed to match with SPIN3 after {MAX_SPIN_TRANSFER_RETRIES} attempts: {e}'
+                    logger.error(error_msg)
+                    await self.register_spin_transfer(
+                        batch_id, success=False, error=error_msg
+                    )
+                    raise
 
         if on_progress:
             matched_count = len([r for r, _ in results.values() if r])
@@ -278,6 +336,18 @@ class AggregationService:
             writer = csv.writer(f, delimiter=';')
             for session, region in results.values():
                 if session:
+                    if not all(
+                        [
+                            session.get('login'),
+                            session.get('framed_ip'),
+                            session.get('timestamp'),
+                            session.get('status_type'),
+                            session.get('station_id'),
+                        ]
+                    ):
+                        logger.warning(f'Skipping incomplete session record: {session}')
+                        continue
+
                     writer.writerow(
                         [
                             session['login'],
@@ -293,10 +363,24 @@ class AggregationService:
         matched_count = len([r for r, _ in results.values() if r])
         logger.info(f'SPIN3 matching completed: {matched_count}/{total} matched')
 
+        await self.register_spin_transfer(batch_id, success=True)
+
+        output_file_path = Path(output_file)
+        if output_file_path.exists():
+            with open(output_file_path, encoding='cp1251') as f:
+                final_line_count = sum(1 for _ in f)
+            skipped_count = matched_count - final_line_count
+            logger.info(
+                f'Output file written: {final_line_count} records '
+                f'({skipped_count} skipped due to validation)'
+            )
+
         return {
             'matched': matched_count,
             'total': total,
             'output_file': output_file,
+            'written_count': final_line_count,
+            'skipped_count': skipped_count,
         }
 
     async def finalize_task(self, batch_id: str, result: dict[str, object]) -> None:

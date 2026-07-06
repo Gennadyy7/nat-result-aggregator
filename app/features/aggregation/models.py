@@ -20,7 +20,9 @@ class AggregationTask(Base):
         comment='ID NatBatch из основного сервиса',
     )
     status: Mapped[str] = mapped_column(
-        String, default='pending', comment='pending | processing | completed | failed'
+        String,
+        default='pending',
+        comment='pending | processing | completed | failed | transferred_to_spin3 | spin3_transfer_failed',
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)

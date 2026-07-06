@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 from ipaddress import IPv4Address
+import os
 from typing import TypedDict
 
 import jaydebeapi  # type: ignore[import-untyped]
@@ -570,56 +571,38 @@ class InformixSPINAdapter:
 
         return results
 
-    # def _get_lookup_tables(
-    #     self,
-    #     reference_date: datetime,
-    #     lookback_days: int,
-    # ) -> list[str]:
-    #     """
-    #     Возвращает список таблиц SPIN3 для поиска с учётом lookback_days.
-    #     Логика как в Java: текущий месяц → дневные, прошлые → месячные.
-    #     """
-    #     tables: list[str] = []
-    #     now = datetime.now()
-
-    #     for day_offset in range(lookback_days):
-    #         target_date = reference_date - timedelta(days=day_offset)
-    #         year, month, day = target_date.year, target_date.month, target_date.day
-
-    #         # Текущий месяц → дневная таблица
-    #         if year == now.year and month == now.month:
-    #             table = f'o_spin_3:sb_d{day:02d}'
-    #         else:
-    #             # Прошлый месяц → месячная таблица
-    #             table = f'spin_3_{year}:sb_m{month:02d}'
-
-    #         if table not in tables:
-    #             tables.append(table)
-
-    #     return tables
-
     def _get_lookup_tables(
         self,
         reference_date: datetime,
         lookback_days: int,
     ) -> list[str]:
+        """
+        Возвращает список таблиц SPIN3 для поиска с учётом lookback_days.
+        Логика как в Java: текущий месяц → дневные, прошлые → месячные.
+        """
+        if os.getenv('SPIN_TEST_MODE', '').lower() == 'true':
+            test_tables = [f'spin_3_2025:sb_m{m:02d}' for m in range(1, 13)]
+            logger.info(f'Using TEST lookup tables: {test_tables}')
+            return test_tables
 
-        tables = [
-            'spin_3_2025:sb_m01',
-            'spin_3_2025:sb_m02',
-            'spin_3_2025:sb_m03',
-            'spin_3_2025:sb_m04',
-            'spin_3_2025:sb_m05',
-            'spin_3_2025:sb_m06',
-            'spin_3_2025:sb_m07',
-            'spin_3_2025:sb_m08',
-            'spin_3_2025:sb_m09',
-            'spin_3_2025:sb_m10',
-            'spin_3_2025:sb_m11',
-            'spin_3_2025:sb_m12',
-        ]
+        tables: list[str] = []
+        now = datetime.now()
 
-        logger.info(f'Using TEST lookup tables: {tables}')
+        for day_offset in range(lookback_days):
+            target_date = reference_date - timedelta(days=day_offset)
+            year, month, day = target_date.year, target_date.month, target_date.day
+
+            if year == now.year and month == now.month:
+                table = f'o_spin_3:sb_d{day:02d}'
+                logger.debug(f'Using daily table {table} for {target_date.date()}')
+            else:
+                table = f'spin_3_{year}:sb_m{month:02d}'
+                logger.debug(f'Using monthly table {table} for {target_date.date()}')
+
+            if table not in tables:
+                tables.append(table)
+
+        logger.info(f'Using production lookup tables: {tables}')
         return tables
 
     def _find_single_session(

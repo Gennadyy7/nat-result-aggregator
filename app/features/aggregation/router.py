@@ -1,4 +1,3 @@
-import asyncio
 import json
 import logging
 from pathlib import Path
@@ -19,8 +18,6 @@ router = APIRouter(prefix='/aggregation', tags=['aggregation'])
 logger = logging.getLogger(__name__)
 
 OUTPUT_DIR = Path('/app/data/aggregated')
-
-_background_tasks: set[asyncio.Task[None]] = set()
 
 
 class NotifyBatchRequest(BaseModel):
@@ -208,7 +205,29 @@ async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
         )
 
         output_file = result.get('output_file')
-        if output_file and isinstance(output_file, str):
+        split_files = result.get('split_output_paths')
+
+        if split_files and isinstance(split_files, list) and split_files:
+            logger.info(
+                f'Processing {len(split_files)} split file(s) for SPIN matching'
+            )
+            for file_path in split_files:
+                logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
+
+                async def spin_callback(
+                    percent: int, matched: int | None = None
+                ) -> None:
+                    await service.update_task_progress(
+                        batch_id, percent, matched=matched, prefix='spin_match:'
+                    )
+
+                await service.match_with_spin3(
+                    input_file=file_path,
+                    batch_id=batch_id,
+                    on_progress=spin_callback,
+                )
+                logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
+        elif output_file and isinstance(output_file, str):
 
             async def spin_callback(percent: int, matched: int | None = None) -> None:
                 await service.update_task_progress(
@@ -220,6 +239,9 @@ async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
                 batch_id=batch_id,
                 on_progress=spin_callback,
             )
+        else:
+            logger.error(f'No output file found for batch {batch_id}')
+            return
 
         await service.finalize_task(batch_id, result)
         logger.info(f'Background aggregation completed for batch {batch_id}')
