@@ -22,19 +22,20 @@ class AggregationTask(Base):
     status: Mapped[str] = mapped_column(
         String,
         default='pending',
-        comment='pending | processing | completed | failed | transferred_to_spin3 | spin3_transfer_failed',
+        comment='pending | downloading | aggregating | matching_spin | completed | failed',
     )
     created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    output_file_path: Mapped[str | None] = mapped_column(
+    aggregated_file_path: Mapped[str | None] = mapped_column(
         String, nullable=True, comment='Путь к агрегированному файлу'
+    )
+    spin_matched_file_path: Mapped[str | None] = mapped_column(
+        String,
+        nullable=True,
+        comment='Путь к итоговому файлу после сопоставления с SPIN3',
     )
     total_lines: Mapped[int] = mapped_column(Integer, default=0)
     error_message: Mapped[str | None] = mapped_column(String, nullable=True)
-
-    progress_percent: Mapped[int | None] = mapped_column(
-        Integer, nullable=True, comment='Прогресс обработки 0-100'
-    )
     matched_count: Mapped[int | None] = mapped_column(
         Integer, default=0, comment='Сколько записей сопоставлено с SPIN3'
     )

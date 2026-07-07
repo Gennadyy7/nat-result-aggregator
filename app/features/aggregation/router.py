@@ -1,6 +1,7 @@
 import json
 import logging
 from pathlib import Path
+from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, HTTPException, Response, status
@@ -22,33 +23,6 @@ OUTPUT_DIR = Path('/app/data/aggregated')
 
 class NotifyBatchRequest(BaseModel):
     batch_id: UUID
-
-
-@router.post('/trigger/{batch_id}')
-async def trigger_aggregation(
-    batch_id: str,
-    background_tasks: BackgroundTasks,
-) -> dict[str, object]:
-    """
-    Запустить агрегацию для NatBatch
-    """
-
-    async def run_aggregation() -> None:
-        async with main_db_manager.get_session() as db:
-            service = AggregationService(db, OUTPUT_DIR)
-            try:
-                result = await service.aggregate_batch(batch_id)
-                logger.info(f'Aggregation result: {result}')
-            except Exception as e:
-                logger.error(f'Aggregation failed: {e}')
-
-    background_tasks.add_task(run_aggregation)
-
-    return {
-        'status': 'accepted',
-        'batch_id': batch_id,
-        'message': 'Aggregation started in background',
-    }
 
 
 @router.get('/debug/main-db')
@@ -194,18 +168,18 @@ async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
     service.batch_id = batch_id
 
     try:
-        await service.update_task_status(batch_id, 'processing')
-
-        async def progress_callback(percent: int) -> None:
-            await service.update_task_progress(batch_id, percent)
-
-        result = await service.aggregate_batch_with_progress(
-            batch_id,
-            on_progress=progress_callback,
+        agg_result = await service.aggregate_batch_with_progress(batch_id)
+        aggregated_file = cast(str | None, agg_result.get('output_file'))
+        split_files = cast(list[str] | None, agg_result.get('split_output_paths'))
+        total_lines_raw = agg_result.get('total_lines', 0)
+        total_lines = (
+            int(total_lines_raw)
+            if isinstance(total_lines_raw, (int, float, str))
+            else 0
         )
 
-        output_file = result.get('output_file')
-        split_files = result.get('split_output_paths')
+        final_spin_file = None
+        total_matched = 0
 
         if split_files and isinstance(split_files, list) and split_files:
             logger.info(
@@ -214,36 +188,44 @@ async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
             for file_path in split_files:
                 logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
 
-                async def spin_callback(
-                    percent: int, matched: int | None = None
-                ) -> None:
-                    await service.update_task_progress(
-                        batch_id, percent, matched=matched, prefix='spin_match:'
-                    )
-
-                await service.match_with_spin3(
+                spin_result = await service.match_with_spin3(
                     input_file=file_path,
                     batch_id=batch_id,
-                    on_progress=spin_callback,
                 )
+
+                output_file_raw = spin_result.get('output_file')
+                if isinstance(output_file_raw, str):
+                    final_spin_file = output_file_raw
+
+                matched_raw = spin_result.get('matched', 0)
+                if isinstance(matched_raw, int):
+                    total_matched += matched_raw
+
                 logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
-        elif output_file and isinstance(output_file, str):
 
-            async def spin_callback(percent: int, matched: int | None = None) -> None:
-                await service.update_task_progress(
-                    batch_id, percent, matched=matched, prefix='spin_match:'
-                )
-
-            await service.match_with_spin3(
-                input_file=output_file,
+        elif aggregated_file and isinstance(aggregated_file, str):
+            spin_result = await service.match_with_spin3(
+                input_file=aggregated_file,
                 batch_id=batch_id,
-                on_progress=spin_callback,
             )
+            output_file_raw = spin_result.get('output_file')
+            if isinstance(output_file_raw, str):
+                final_spin_file = output_file_raw
+
+            matched_raw = spin_result.get('matched', 0)
+            if isinstance(matched_raw, int):
+                total_matched = matched_raw
         else:
             logger.error(f'No output file found for batch {batch_id}')
             return
 
-        await service.finalize_task(batch_id, result)
+        await service.finalize_task(
+            batch_id=batch_id,
+            aggregated_file=aggregated_file,
+            spin_matched_file=final_spin_file,
+            total_lines=total_lines,
+            matched_count=total_matched,
+        )
         logger.info(f'Background aggregation completed for batch {batch_id}')
 
     except Exception as e:
@@ -273,14 +255,14 @@ async def get_aggregation_status(batch_id: str) -> dict[str, object]:
             else None,
         }
 
-        if result.progress_percent is not None:
-            response_data['progress_percent'] = result.progress_percent
         if result.matched_count is not None:
             response_data['matched_count'] = result.matched_count
         if result.total_to_match is not None:
             response_data['total_to_match'] = result.total_to_match
-        if result.output_file_path:
-            response_data['output_file'] = result.output_file_path
+        if result.aggregated_file_path:
+            response_data['aggregated_file'] = result.aggregated_file_path
+        if result.spin_matched_file_path:
+            response_data['spin_matched_file'] = result.spin_matched_file_path
         if result.error_message:
             response_data['error'] = result.error_message
 

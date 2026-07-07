@@ -620,7 +620,7 @@ class InformixSPINAdapter:
 
         try:
             sql_start = f"""
-                SELECT FIRST 1 login, framed_ip, timestamp, status_type, station_id
+                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
                 FROM {table_name}
                 WHERE framed_ip = ?
                   AND status_type = 'Start'
@@ -633,7 +633,7 @@ class InformixSPINAdapter:
                 return self._format_session_result(row)
 
             sql_stop = f"""
-                SELECT FIRST 1 login, framed_ip, timestamp, status_type, station_id
+                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
                 FROM {table_name}
                 WHERE framed_ip = ?
                   AND status_type = 'Stop'
@@ -663,14 +663,14 @@ class InformixSPINAdapter:
 
     def _format_session_result(self, row: tuple[object, ...]) -> SpinSessionResult:
         """Конвертирует строку из БД в формат выходного файла."""
-        login = self.safe_str(row[0])
+        user_name = self.safe_str(row[0])
         framed_ip_int = self.safe_int(row[1])
         timestamp_int = self.safe_int(row[2])
         status_type = self.safe_str(row[3])
         station_id = self.safe_str(row[4])
 
         return {
-            'login': login,
+            'login': user_name,
             'framed_ip': self.int_to_ip(framed_ip_int),
             'timestamp': self.timestamp_to_str(timestamp_int),
             'status_type': status_type,
