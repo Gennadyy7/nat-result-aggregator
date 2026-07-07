@@ -543,3 +543,93 @@ def debug_raw_full_records(
             cursor.close()
     except Exception as e:
         return {'error': str(e)}
+
+
+@router.get('/debug/test_ips')
+def debug_test_ips(
+    database: str = Query(default='o_spin_3', description='Имя БД'),
+    table: str = Query(
+        default='sb_d04', description='Имя таблицы (например, sb_d04, sb_d05, sb_d06)'
+    ),
+    limit: int = Query(default=20, ge=1, le=100, description='Количество записей'),
+) -> dict[str, object]:
+    """
+    Возвращает реальные IP-адреса из тестовых таблиц в читаемом формате.
+    Используйте эти данные для создания тестового NAT-файла.
+    """
+    try:
+        conn = informix_manager.get_connection()
+        cursor = conn.cursor()
+
+        try:
+            cursor.execute(f"""
+                SELECT FIRST {limit}
+                    framed_ip,
+                    timestamp,
+                    login,
+                    user_name,
+                    station_id,
+                    status_type,
+                    nas_ip,
+                    session_id
+                FROM {database}:{table}
+                WHERE framed_ip > 0
+                  AND timestamp > 0
+                  AND status_type = 'Start'
+                ORDER BY timestamp DESC
+            """)
+
+            rows = cursor.fetchall()
+            records: list[dict[str, object]] = []
+
+            safe_str = InformixSPINAdapter.safe_str
+            safe_int = InformixSPINAdapter.safe_int
+            int_to_ip = InformixSPINAdapter.int_to_ip
+            timestamp_to_str = InformixSPINAdapter.timestamp_to_str
+
+            for row in rows:
+                framed_ip_int = safe_int(row[0])
+                timestamp_int = safe_int(row[1])
+
+                # Конвертируем IP из integer в строку
+                ip_str = int_to_ip(framed_ip_int)
+
+                # Конвертируем timestamp в читаемую дату (используем существующий метод)
+                dt_str = timestamp_to_str(timestamp_int)
+
+                # Если timestamp_to_str вернул пустую строку, попробуем получить дату вручную
+                if not dt_str and timestamp_int > 0:
+                    try:
+                        dt = datetime.fromtimestamp(timestamp_int)
+                        dt_str = dt.strftime('%Y-%m-%d %H:%M:%S')
+                    except (ValueError, OSError):
+                        dt_str = ''
+
+                records.append(
+                    {
+                        'ip_str': ip_str,
+                        'ip_int': framed_ip_int,
+                        'timestamp_unix': timestamp_int,
+                        'datetime_readable': dt_str,
+                        'login': safe_str(row[2]),
+                        'user_name': safe_str(row[3]),
+                        'station_id': safe_str(row[4]),
+                        'status_type': safe_str(row[5]),
+                        'nas_ip': int_to_ip(safe_int(row[6])),
+                        'session_id': safe_str(row[7]),
+                        'csv_line': f'{dt_str};{ip_str};;;;;;6',
+                    }
+                )
+
+            return {
+                'database': database,
+                'table': table,
+                'total_found': len(records),
+                'hint': 'Используйте поле "csv_line" для создания тестового файла. Формат: datetime;ip;;;;;;region',
+                'records': records,
+            }
+        finally:
+            cursor.close()
+
+    except Exception as e:
+        return {'error': str(e), 'error_type': type(e).__name__}

@@ -112,25 +112,25 @@ async def notify_batch(
     Обработка идёт в фоне
     Клиент опрашивает GET /status/{batch_id}
     """
-    batch_id_str = str(request.batch_id)
-    logger.info(f'Received notify request for batch {batch_id_str} (force={force})')
+    batch_id = request.batch_id
+    logger.info(f'Received notify request for batch {batch_id} (force={force})')
 
     async with main_db_manager.get_session() as db:
         existing = await db.execute(
-            select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id_str)
+            select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
         )
 
         existing_task = existing.scalar_one_or_none()
 
         if existing_task and not force:
-            logger.warning(f'Task already exists for batch {batch_id_str}')
+            logger.warning(f'Task already exists for batch {batch_id}')
             return Response(
                 status_code=status.HTTP_202_ACCEPTED,
                 content=json.dumps(
                     {
-                        'batch_id': batch_id_str,
+                        'batch_id': str(batch_id),
                         'status': 'already_processing',
-                        'status_url': f'/aggregation/status/{batch_id_str}',
+                        'status_url': f'/aggregation/status/{batch_id}',
                         'message': 'Use ?force=true to re-run aggregation',
                     }
                 ),
@@ -138,21 +138,19 @@ async def notify_batch(
             )
 
         if existing_task and force:
-            logger.info(
-                f'Force re-run: deleting existing task for batch {batch_id_str}'
-            )
+            logger.info(f'Force re-run: deleting existing task for batch {batch_id}')
             await db.delete(existing_task)
             await db.commit()
 
-    background_tasks.add_task(_run_aggregation_background, batch_id_str, OUTPUT_DIR)
+    background_tasks.add_task(_run_aggregation_background, batch_id, OUTPUT_DIR)
 
     return Response(
         status_code=status.HTTP_202_ACCEPTED,
         content=json.dumps(
             {
-                'batch_id': batch_id_str,
+                'batch_id': str(batch_id),
                 'status': 'accepted_for_processing',
-                'status_url': f'/aggregation/status/{batch_id_str}',
+                'status_url': f'/aggregation/status/{batch_id}',
                 'message': 'Processing started. Poll status endpoint for updates.',
             }
         ),
@@ -160,7 +158,7 @@ async def notify_batch(
     )
 
 
-async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
+async def _run_aggregation_background(batch_id: UUID, output_dir: Path) -> None:
     """Фоновая задача агрегации — БЕЗ долгой сессии"""
     logger.info(f'Background aggregation started for batch {batch_id}')
 
@@ -234,7 +232,7 @@ async def _run_aggregation_background(batch_id: str, output_dir: Path) -> None:
 
 
 @router.get('/status/{batch_id}')
-async def get_aggregation_status(batch_id: str) -> dict[str, object]:
+async def get_aggregation_status(batch_id: UUID) -> dict[str, object]:
     async with main_db_manager.get_session() as db:
         task = await db.execute(
             select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
@@ -247,6 +245,7 @@ async def get_aggregation_status(batch_id: str) -> dict[str, object]:
             )
 
         response_data: dict[str, object] = {
+            'id': str(result.id),
             'batch_id': result.nat_batch_id,
             'status': result.status,
             'created_at': result.created_at.isoformat() if result.created_at else None,

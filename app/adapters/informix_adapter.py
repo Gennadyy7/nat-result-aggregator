@@ -602,7 +602,7 @@ class InformixSPINAdapter:
             if table not in tables:
                 tables.append(table)
 
-        logger.info(f'Using production lookup tables: {tables}')
+        logger.info(f'Using lookup tables: {tables}')
         return tables
 
     def _find_single_session(
@@ -616,34 +616,41 @@ class InformixSPINAdapter:
         Возвращает None, если не найдено.
         """
         conn = self._get_connection()
-        cursor = conn.cursor()
 
         try:
-            sql_start = f"""
-                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                FROM {table_name}
-                WHERE framed_ip = ?
-                  AND status_type = 'Start'
-                  AND timestamp <= ?
-                ORDER BY timestamp DESC
-            """
-            cursor.execute(sql_start, [ip_int, target_timestamp])
-            row = cursor.fetchone()
-            if row:
-                return self._format_session_result(row)
+            cursor_start = conn.cursor()
+            try:
+                sql_start = f"""
+                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                    FROM {table_name}
+                    WHERE framed_ip = ?
+                    AND status_type = 'Start'
+                    AND timestamp <= ?
+                    ORDER BY timestamp DESC
+                """
+                cursor_start.execute(sql_start, [ip_int, target_timestamp])
+                row = cursor_start.fetchone()
+                if row:
+                    return self._format_session_result(row)
+            finally:
+                cursor_start.close()
 
-            sql_stop = f"""
-                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                FROM {table_name}
-                WHERE framed_ip = ?
-                  AND status_type = 'Stop'
-                  AND timestamp >= ?
-                ORDER BY timestamp ASC
-            """
-            cursor.execute(sql_stop, [ip_int, target_timestamp])
-            row = cursor.fetchone()
-            if row:
-                return self._format_session_result(row)
+            cursor_stop = conn.cursor()
+            try:
+                sql_stop = f"""
+                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                    FROM {table_name}
+                    WHERE framed_ip = ?
+                    AND status_type = 'Stop'
+                    AND timestamp >= ?
+                    ORDER BY timestamp ASC
+                """
+                cursor_stop.execute(sql_stop, [ip_int, target_timestamp])
+                row = cursor_stop.fetchone()
+                if row:
+                    return self._format_session_result(row)
+            finally:
+                cursor_stop.close()
 
             return None
 
@@ -658,8 +665,6 @@ class InformixSPINAdapter:
                     f'Error querying {table_name} for IP={ip_int}, ts={target_timestamp}: {e}'
                 )
             return None
-        finally:
-            cursor.close()
 
     def _format_session_result(self, row: tuple[object, ...]) -> SpinSessionResult:
         """Конвертирует строку из БД в формат выходного файла."""

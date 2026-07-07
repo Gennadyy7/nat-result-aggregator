@@ -32,9 +32,9 @@ class AggregationService:
         self.output_dir = output_dir
         self.nat_client = NATClient()  # type: ignore[no-untyped-call]
         self.aggregator = ResultAggregator(output_dir)
-        self.batch_id: str | None = None
+        self.batch_id: UUID | None = None
 
-    async def update_task_status(self, batch_id: str, status: str) -> bool:
+    async def update_task_status(self, batch_id: UUID, status: str) -> bool:
         """Обновляет статус задачи в БД."""
         if self.db is not None:
             result = await self.db.execute(
@@ -54,7 +54,7 @@ class AggregationService:
                 return result.rowcount > 0  # type: ignore[attr-defined, no-any-return]
 
     async def update_match_progress(
-        self, batch_id: str, total: int, matched: int
+        self, batch_id: UUID, total: int, matched: int
     ) -> None:
         """Обновляет счетчики матчинга с SPIN3"""
         update_data = {
@@ -76,7 +76,7 @@ class AggregationService:
                 )
                 await db.commit()
 
-    async def aggregate_batch_with_progress(self, batch_id: str) -> dict[str, object]:
+    async def aggregate_batch_with_progress(self, batch_id: UUID) -> dict[str, object]:
         """Агрегация с callback для обновления прогресса."""
         logger.info(f'Starting aggregation with progress tracking for batch {batch_id}')
 
@@ -98,7 +98,7 @@ class AggregationService:
 
             await self.update_task_status(batch_id, 'aggregating')
             stats = await self.aggregator.aggregate_files(
-                batch_id=batch_id,
+                batch_id=str(batch_id),
                 file_contents=file_contents,
             )
             await self._save_task_result(agg_task, stats)
@@ -118,7 +118,7 @@ class AggregationService:
     async def match_with_spin3(
         self,
         input_file: str,
-        batch_id: str,
+        batch_id: UUID,
     ) -> dict[str, object]:
         """Сопоставляет агрегированный NAT-файл с сессиями из SPIN3."""
         logger.info(f'Starting SPIN3 matching for batch {batch_id}')
@@ -162,6 +162,7 @@ class AggregationService:
 
         for attempt in range(MAX_SPIN_TRANSFER_RETRIES):
             try:
+                adapter = InformixSPINAdapter()
                 for i in range(0, len(rows_with_region), batch_size):
                     batch_pairs = [
                         (ip, ts) for ip, ts, _ in rows_with_region[i : i + batch_size]
@@ -245,7 +246,7 @@ class AggregationService:
 
     async def finalize_task(
         self,
-        batch_id: str,
+        batch_id: UUID,
         aggregated_file: str | None,
         spin_matched_file: str | None,
         total_lines: int,
@@ -276,7 +277,7 @@ class AggregationService:
                 )
                 await db.commit()
 
-    async def fail_task(self, batch_id: str, error: str) -> None:
+    async def fail_task(self, batch_id: UUID, error: str) -> None:
         """Помечает задачу как failed."""
         if self.db is not None:
             await self.db.execute(
@@ -301,7 +302,7 @@ class AggregationService:
                 )
                 await db.commit()
 
-    async def _get_or_create_task(self, batch_id: str) -> AggregationTask:
+    async def _get_or_create_task(self, batch_id: UUID) -> AggregationTask:
         async with main_db_manager.get_session() as db:
             result = await db.execute(
                 select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
@@ -313,21 +314,19 @@ class AggregationService:
                 await db.commit()
             return task
 
-    async def _load_batch(self, batch_id: str) -> NatBatch:
+    async def _load_batch(self, batch_id: UUID) -> NatBatch:
         async with main_db_manager.get_session() as db:
-            result = await db.execute(
-                select(NatBatch).where(NatBatch.id == UUID(batch_id))
-            )
+            result = await db.execute(select(NatBatch).where(NatBatch.id == batch_id))
             batch = result.scalar_one_or_none()
             if not batch:
                 raise ValueError(f'NatBatch {batch_id} not found')
             return batch
 
-    async def _load_completed_tasks(self, batch_id: str) -> list[NatTask]:
+    async def _load_completed_tasks(self, batch_id: UUID) -> list[NatTask]:
         async with main_db_manager.get_session() as db:
             result = await db.execute(
                 select(NatTask).where(
-                    NatTask.batch_id == UUID(batch_id),
+                    NatTask.batch_id == batch_id,
                     NatTask.status == NatTaskStatus.COMPLETED,
                 )
             )

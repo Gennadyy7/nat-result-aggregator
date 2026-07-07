@@ -62,6 +62,21 @@ class InformixManager:
 
         raise RuntimeError('Failed to connect to Informix after multiple attempts')
 
+    def _is_connection_alive(self) -> bool:
+        if self._conn is None:
+            return False
+        try:
+            cursor = self._conn.cursor()
+            try:
+                cursor.execute('SELECT 1 FROM systables WHERE tabid = 1')
+                cursor.fetchone()
+                return True
+            finally:
+                cursor.close()
+        except Exception as e:
+            logger.warning(f'Informix connection health check failed: {e}')
+            return False
+
     def close(self) -> None:
         if self._conn:
             self._conn.close()
@@ -70,6 +85,8 @@ class InformixManager:
 
     def get_connection(self) -> jaydebeapi.Connection:
         if self._conn is None:
+            logger.info('Informix connection is dead or missing, reconnecting...')
+            self.close()
             self.init()
 
         if self._conn is None:

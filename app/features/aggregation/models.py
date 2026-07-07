@@ -1,6 +1,7 @@
 from datetime import datetime
+from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Integer, String
+from sqlalchemy import DateTime, Integer, String, Uuid
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database_main import MainBase as Base
@@ -11,9 +12,14 @@ class AggregationTask(Base):
 
     __tablename__ = 'aggregation_tasks'
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
-    nat_batch_id: Mapped[str] = mapped_column(
-        String,
+    id: Mapped[UUID] = mapped_column(
+        Uuid,
+        primary_key=True,
+        default=uuid4,
+        index=True,
+    )
+    nat_batch_id: Mapped[UUID] = mapped_column(
+        Uuid,
         nullable=False,
         index=True,
         unique=True,
