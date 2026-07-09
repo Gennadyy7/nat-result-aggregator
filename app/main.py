@@ -4,14 +4,22 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from fastapi_keycloak_middleware import setup_keycloak_middleware
 import uvicorn
 
 from app.core.config import settings
 from app.core.database import informix_manager
 from app.core.database_main import main_db_manager
+from app.core.keycloak import get_keycloak_config, map_user
 from app.core.logging import get_logger, setup_logging
-from app.features.aggregation.router import router as aggregation_router
-from app.features.spin.router import router
+from app.features.aggregation.router import (
+    debug_router as aggregation_debug_router,
+    service_router as aggregation_service_router,
+)
+from app.features.spin.router import (
+    protected_router as spin_protected_router,
+    router as spin_router,
+)
 
 logger = get_logger(__name__)
 
@@ -21,15 +29,32 @@ app = FastAPI(
     version='0.1.0',
 )
 
+setup_keycloak_middleware(
+    app,
+    keycloak_configuration=get_keycloak_config(),
+    user_mapper=map_user,
+    exclude_patterns=[
+        '^/$',
+        '/spin/health',
+        '/docs',
+        '/openapi.json',
+    ],
+    add_swagger_auth=True,
+    swagger_openId_base_url=settings.KEYCLOAK_SWAGGER_BASE_URL,
+)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=['*'],
+    allow_credentials=True,
     allow_methods=['*'],
     allow_headers=['*'],
 )
 
-app.include_router(router)
-app.include_router(aggregation_router)
+app.include_router(spin_router)
+app.include_router(spin_protected_router)
+app.include_router(aggregation_debug_router)
+app.include_router(aggregation_service_router)
 
 
 TEST_FILES_DIR = Path('/app/data/test_files')

@@ -4,17 +4,28 @@ from pathlib import Path
 from typing import cast
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi_keycloak_middleware import get_user
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from app.core.database_main import main_db_manager
+from app.features.auth.dependencies import require_batch_notify_service
 from app.models.main_service.models import NatBatch, NatIntake, NatTask
 
 from .models import AggregationTask
 from .service import AggregationService
 
-router = APIRouter(prefix='/aggregation', tags=['aggregation'])
+debug_router = APIRouter(
+    prefix='/aggregation',
+    tags=['aggregation'],
+    dependencies=[Depends(get_user)],
+)
+service_router = APIRouter(
+    prefix='/aggregation',
+    tags=['aggregation'],
+    dependencies=[Depends(require_batch_notify_service)],
+)
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +36,7 @@ class NotifyBatchRequest(BaseModel):
     batch_id: UUID
 
 
-@router.get('/debug/main-db')
+@debug_router.get('/debug/main-db')
 async def debug_main_db() -> dict[str, object]:
     """Проверка подключения к PostgreSQL основного сервиса."""
     try:
@@ -35,7 +46,11 @@ async def debug_main_db() -> dict[str, object]:
             task_count = (await db.execute(select(func.count(NatTask.id)))).scalar()
 
             completed_tasks = (
-                (await db.execute(select(NatTask).where(NatTask.status == 30).limit(5)))
+                (
+                    await db.execute(
+                        select(NatTask).where(NatTask.status == 30).limit(15)
+                    )
+                )
                 .scalars()
                 .all()
             )
@@ -64,7 +79,7 @@ async def debug_main_db() -> dict[str, object]:
         return {'status': 'error', 'error': str(e)}
 
 
-@router.get('/debug/batches')
+@debug_router.get('/debug/batches')
 async def debug_batches() -> dict[str, object]:
     """Показать все NatBatch с их задачами."""
     try:
@@ -101,7 +116,7 @@ async def debug_batches() -> dict[str, object]:
         return {'error': str(e)}
 
 
-@router.post('/notify')
+@service_router.post('/notify')
 async def notify_batch(
     request: NotifyBatchRequest, background_tasks: BackgroundTasks, force: bool = False
 ) -> Response:
@@ -231,7 +246,7 @@ async def _run_aggregation_background(batch_id: UUID, output_dir: Path) -> None:
         await service.fail_task(batch_id, str(e))
 
 
-@router.get('/status/{batch_id}')
+@service_router.get('/status/{batch_id}')
 async def get_aggregation_status(batch_id: UUID) -> dict[str, object]:
     async with main_db_manager.get_session() as db:
         task = await db.execute(

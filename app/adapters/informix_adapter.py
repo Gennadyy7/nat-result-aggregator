@@ -43,6 +43,12 @@ class InformixSPINAdapter:
             self._conn = informix_manager.get_connection()
         return self._conn
 
+    def _get_effective_now(self) -> datetime:
+        now = datetime.now()
+        if os.getenv('SPIN_TEST_MODE', '').lower() == 'true':
+            now = now.replace(year=2025)
+        return now
+
     def get_sessions_mac_op(self, mac_address: str) -> list[dict[str, object]]:
         """
         Режим mac_op: поиск по MAC за текущий день.
@@ -51,7 +57,8 @@ class InformixSPINAdapter:
         normalized_mac = self._normalize_mac(mac_address)
         logger.info('mac_op: querying MAC={} for today', normalized_mac)
 
-        today = datetime.now()
+        # today = datetime.now()
+        today = self._get_effective_now()
         day = today.day
         table_name = f'o_spin_3:sb_d{day:02d}'
 
@@ -80,7 +87,8 @@ class InformixSPINAdapter:
             'login_op: querying login={} (cleaned={}) for today', login, cleaned_login
         )
 
-        today = datetime.now()
+        # today = datetime.now()
+        today = self._get_effective_now()
         day = today.day
         table_name = f'o_spin_3:sb_d{day:02d}'
 
@@ -107,7 +115,8 @@ class InformixSPINAdapter:
         ip_int = self._ip_to_int(ip_address)
         logger.info('ip_op: querying IP={} (int={}) for today', ip_address, ip_int)
 
-        today = datetime.now()
+        # today = datetime.now()
+        today = self._get_effective_now()
         day = today.day
         table_name = f'o_spin_3:sb_d{day:02d}'
 
@@ -353,7 +362,8 @@ class InformixSPINAdapter:
         """
         tables: list[str] = []
         current = date_from.replace(hour=0, minute=0, second=0, microsecond=0)
-        now = datetime.now()
+        # now = datetime.now()
+        now = self._get_effective_now()
 
         while current <= date_to:
             year = current.year
@@ -580,13 +590,16 @@ class InformixSPINAdapter:
         Возвращает список таблиц SPIN3 для поиска с учётом lookback_days.
         Логика как в Java: текущий месяц → дневные, прошлые → месячные.
         """
-        if os.getenv('SPIN_TEST_MODE', '').lower() == 'true':
-            test_tables = [f'spin_3_2025:sb_m{m:02d}' for m in range(1, 13)]
-            logger.info(f'Using TEST lookup tables: {test_tables}')
-            return test_tables
-
         tables: list[str] = []
-        now = datetime.now()
+        now = self._get_effective_now()
+
+        # В тестовом режиме сдвигаем reference_date на 2025 год,
+        # чтобы код искал в тестовых БД o_spin_3 (дни) и spin_3_2025 (месяцы)
+        if os.getenv('SPIN_TEST_MODE', '').lower() == 'true':
+            reference_date = reference_date.replace(year=2025)
+            logger.info(
+                f'TEST MODE: Effective "now" is {now.date()}, reference_date is {reference_date.date()}'
+            )
 
         for day_offset in range(lookback_days):
             target_date = reference_date - timedelta(days=day_offset)

@@ -40,6 +40,16 @@ class Settings(BaseSettings):
     NAT_API_USER: str
     NAT_API_TIMEOUT_SEC: float = 15.0
 
+    KEYCLOAK_URL: str
+    KEYCLOAK_REALM: str
+    KEYCLOAK_CLIENT_ID: str
+    KEYCLOAK_CLIENT_SECRET: str | None = None
+
+    KEYCLOAK_SWAGGER_CLIENT_ID: str
+    KEYCLOAK_SWAGGER_BASE_URL: str
+
+    BATCH_NOTIFY_CLIENT_ID: str = 'nat_batch_notify_worker_client'
+
     @model_validator(mode='after')
     def validate_informix_config(self) -> Self:
         if self.informix_url_env:

@@ -1,7 +1,8 @@
 from datetime import datetime
 
-from fastapi import APIRouter, Query
-from fastapi.responses import JSONResponse
+from fastapi import APIRouter, Depends, Query
+from fastapi.responses import JSONResponse, Response
+from fastapi_keycloak_middleware import get_user
 
 from app.adapters.informix_adapter import InformixSPINAdapter
 from app.core.database import informix_manager
@@ -9,6 +10,11 @@ from app.features.spin.schemas import RadiusSession
 from app.features.spin.service import spin_service
 
 router = APIRouter(prefix='/spin', tags=['spin'])
+protected_router = APIRouter(
+    prefix='/spin',
+    tags=['spin'],
+    dependencies=[Depends(get_user)],
+)
 
 
 @router.get('/health')
@@ -28,28 +34,28 @@ def health_check() -> JSONResponse:
         )
 
 
-@router.get('/sessions/mac_op', response_model=list[RadiusSession])
+@protected_router.get('/sessions/mac_op', response_model=list[RadiusSession])
 def get_sessions_mac_op(
     mac: str = Query(..., description='MAC-адрес (формат: 00:11:22:33:44:55)'),
 ) -> list[RadiusSession]:
     return spin_service.get_sessions_mac_op(mac)
 
 
-@router.get('/sessions/login_op', response_model=list[RadiusSession])
+@protected_router.get('/sessions/login_op', response_model=list[RadiusSession])
 def get_sessions_login_op(
     login: str = Query(..., description='Логин пользователя'),
 ) -> list[RadiusSession]:
     return spin_service.get_sessions_login_op(login)
 
 
-@router.get('/sessions/ip_op', response_model=list[RadiusSession])
+@protected_router.get('/sessions/ip_op', response_model=list[RadiusSession])
 def get_sessions_ip_op(
     ip: str = Query(..., description='IPv4-адрес (формат: 192.168.1.100)'),
 ) -> list[RadiusSession]:
     return spin_service.get_sessions_ip_op(ip)
 
 
-@router.get('/sessions/login_inf', response_model=list[RadiusSession])
+@protected_router.get('/sessions/login_inf', response_model=list[RadiusSession])
 def get_sessions_login_inf(
     login: str = Query(..., description='Логин пользователя'),
     date_from: datetime = Query(..., description='Начало диапазона'),
@@ -58,7 +64,7 @@ def get_sessions_login_inf(
     return spin_service.get_sessions_login_inf(login, date_from, date_to)
 
 
-@router.get('/debug/all_databases')
+@protected_router.get('/debug/all_databases')
 def debug_all_databases() -> dict[str, object]:
     try:
         conn = informix_manager.get_connection()
@@ -102,7 +108,7 @@ def debug_all_databases() -> dict[str, object]:
         return {'error': str(e)}
 
 
-@router.get('/debug/sample_logins')
+@protected_router.get('/debug/sample_logins')
 def debug_sample_logins() -> dict[str, object]:
     try:
         conn = informix_manager.get_connection()
@@ -201,7 +207,7 @@ def debug_sample_logins() -> dict[str, object]:
         return {'error': str(e)}
 
 
-@router.get('/debug/raw_sample')
+@protected_router.get('/debug/raw_sample')
 def debug_raw_sample() -> dict[str, object]:
     try:
         conn = informix_manager.get_connection()
@@ -237,7 +243,7 @@ def debug_raw_sample() -> dict[str, object]:
         return {'error': str(e)}
 
 
-@router.get('/debug/test_query')
+@protected_router.get('/debug/test_query')
 def debug_test_query(
     login: str = Query(...),
     date_from: datetime = Query(...),
@@ -393,7 +399,7 @@ def debug_test_query(
         return {'error': str(e)}
 
 
-@router.get('/debug/table_schema')
+@protected_router.get('/debug/table_schema')
 def debug_table_schema(
     database: str = Query(default='spin_3_2025', description='Имя БД'),
     table: str = Query(default='sb_m01', description='Имя таблицы'),
@@ -485,7 +491,7 @@ def debug_table_schema(
         return {'error': str(e), 'error_type': type(e).__name__}
 
 
-@router.get('/debug/raw_full_records')
+@protected_router.get('/debug/raw_full_records')
 def debug_raw_full_records(
     database: str = Query(default='spin_3_2025'),
     table: str = Query(default='sb_m01'),
@@ -545,17 +551,23 @@ def debug_raw_full_records(
         return {'error': str(e)}
 
 
-@router.get('/debug/test_ips')
+@protected_router.get('/debug/test_ips', response_model=None)
 def debug_test_ips(
     database: str = Query(default='o_spin_3', description='Имя БД'),
     table: str = Query(
         default='sb_d04', description='Имя таблицы (например, sb_d04, sb_d05, sb_d06)'
     ),
-    limit: int = Query(default=20, ge=1, le=100, description='Количество записей'),
-) -> dict[str, object]:
+    limit: int = Query(default=20, ge=1, le=10000, description='Количество записей'),
+    format: str = Query(
+        default='text',
+        description='Формат вывода: text (plain CSV) или json',
+    ),
+) -> Response | dict[str, object]:
     """
-    Возвращает реальные IP-адреса из тестовых таблиц в читаемом формате.
-    Используйте эти данные для создания тестового NAT-файла.
+    Возвращает тестовые данные в формате NAT-файла.
+
+    По умолчанию возвращает plain text (CSV), который можно сразу
+    сохранить в файл и использовать для тестирования агрегации.
     """
     try:
         conn = informix_manager.get_connection()
@@ -580,52 +592,86 @@ def debug_test_ips(
             """)
 
             rows = cursor.fetchall()
-            records: list[dict[str, object]] = []
 
-            safe_str = InformixSPINAdapter.safe_str
             safe_int = InformixSPINAdapter.safe_int
             int_to_ip = InformixSPINAdapter.int_to_ip
-            timestamp_to_str = InformixSPINAdapter.timestamp_to_str
 
-            for row in rows:
+            csv_lines: list[str] = []
+            records: list[dict[str, object]] = []
+
+            common_resource_ip = '37.214.67.192'
+
+            for idx, row in enumerate(rows):
                 framed_ip_int = safe_int(row[0])
                 timestamp_int = safe_int(row[1])
 
-                # Конвертируем IP из integer в строку
                 ip_str = int_to_ip(framed_ip_int)
 
-                # Конвертируем timestamp в читаемую дату (используем существующий метод)
-                dt_str = timestamp_to_str(timestamp_int)
+                try:
+                    dt = datetime.fromtimestamp(timestamp_int)
+                    dt_str = dt.strftime('%Y-%m-%d %H:%M:%S')
+                except (ValueError, OSError, OverflowError):
+                    dt_str = ''
 
-                # Если timestamp_to_str вернул пустую строку, попробуем получить дату вручную
-                if not dt_str and timestamp_int > 0:
-                    try:
-                        dt = datetime.fromtimestamp(timestamp_int)
-                        dt_str = dt.strftime('%Y-%m-%d %H:%M:%S')
-                    except (ValueError, OSError):
-                        dt_str = ''
+                src_port = 1024 + ((idx * 7919 + timestamp_int) % 64511)
+
+                dst_port = 53 if idx % 3 == 0 else 443
+
+                nas_ip_int = safe_int(row[6])
+                src_xlated = (
+                    int_to_ip(nas_ip_int)
+                    if nas_ip_int > 0
+                    else f'86.57.{(idx % 255) + 1}.{(idx * 3 % 255) + 1}'
+                )
+
+                src_port_xlated = 5000 + (idx % 1000)
+
+                region = '7'
+
+                csv_line = (
+                    f'{dt_str};'
+                    f'"{ip_str}";'
+                    f'"{common_resource_ip}";'
+                    f'{src_port};'
+                    f'{dst_port};'
+                    f'"{src_xlated}";'
+                    f'{src_port_xlated};'
+                    f'"{region}"'
+                )
+                csv_lines.append(csv_line)
 
                 records.append(
                     {
                         'ip_str': ip_str,
-                        'ip_int': framed_ip_int,
                         'timestamp_unix': timestamp_int,
                         'datetime_readable': dt_str,
-                        'login': safe_str(row[2]),
-                        'user_name': safe_str(row[3]),
-                        'station_id': safe_str(row[4]),
-                        'status_type': safe_str(row[5]),
-                        'nas_ip': int_to_ip(safe_int(row[6])),
-                        'session_id': safe_str(row[7]),
-                        'csv_line': f'{dt_str};{ip_str};;;;;;6',
+                        'login': InformixSPINAdapter.safe_str(row[2]),
+                        'user_name': InformixSPINAdapter.safe_str(row[3]),
+                        'station_id': InformixSPINAdapter.safe_str(row[4]),
+                        'nas_ip': src_xlated,
+                        'csv_line': csv_line,
                     }
+                )
+
+            if format.lower() == 'text':
+                content = '\n'.join(csv_lines)
+                return Response(
+                    content=content,
+                    media_type='text/plain; charset=utf-8',
+                    headers={
+                        'Content-Disposition': f'inline; filename="test_nat_{table}.csv"',
+                    },
                 )
 
             return {
                 'database': database,
                 'table': table,
                 'total_found': len(records),
-                'hint': 'Используйте поле "csv_line" для создания тестового файла. Формат: datetime;ip;;;;;;region',
+                'hint': (
+                    'Используйте ?format=text для получения plain text. '
+                    'Формат: datetime;"framed_ip";"resource_ip";src_port;dst_port;"src_xlated";src_port_xlated;"region"'
+                ),
+                'csv_lines': csv_lines,
                 'records': records,
             }
         finally:
