@@ -14,8 +14,7 @@ services:
     networks:
       - app_network
       - nat_shared_network
-      # Подключить к сети Keycloak intake, если KEYCLOAK_URL указывает на keycloak_service
-      # - keycloak_network
+      - keycloak_network
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8002/spin/health"]
       interval: 10s
@@ -30,3 +29,6 @@ networks:
   nat_shared_network: 
     external: true
     name: nat_shared_network
+  keycloak_network:
+    external: true
+    name: nat_request_intake_keycloak_network

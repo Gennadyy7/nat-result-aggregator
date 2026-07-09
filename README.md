@@ -22,6 +22,7 @@
 - [📈 Polling и прогресс](#-polling-и-прогресс)
 - [📄 Формат файлов](#-формат-файлов)
 - [🔗 Интеграция с основным сервисом](#-интеграция-с-основным-сервисом)
+- [🔐 Аутентификация (Keycloak)](#-аутентификация-keycloak)
 - [🛠 Отладка](#-отладка)
 
 ---
@@ -66,8 +67,8 @@ graph LR
 git clone <repository-url>
 cd nat_result_aggregator
 
-cp .env.real.example .env.real
-# Отредактировать переменные под вашу среду
+cp .env.example .env.real
+# Отредактировать переменные под вашу среду (включая KEYCLOAK_*)
 ```
 
 ### 2. Запуск через Docker Compose
@@ -81,25 +82,28 @@ docker compose logs -f spin_service
 ### 3. Проверка работоспособности
 
 ```bash
-# Health check
+# Health check (публичный, без токена)
 curl http://localhost:8004/spin/health
 # → {"status":"ok","database":"connected"}
 
-# Проверка подключения к БД основного сервиса
-curl http://localhost:8004/aggregation/debug/main-db
+# Проверка подключения к БД основного сервиса (требует JWT)
+curl -H "Authorization: Bearer <access_token>" \
+  http://localhost:8004/aggregation/debug/main-db
 ```
 
 ### 4. Тестовая агрегация с SPIN matching
 
 ```bash
-# 1. Запустить агрегацию
+# 1. Запустить агрегацию (требует service account токен)
 curl -X POST http://localhost:8004/aggregation/notify \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <service_account_token>" \
   -d '{"batch_id": "22222222-2222-2222-2222-222222222222"}'
 # → 202 Accepted
 
-# 2. Опросить статус (polling каждые 5 сек)
-curl http://localhost:8004/aggregation/status/22222222-2222-2222-2222-222222222222
+# 2. Опросить статус (тот же service account)
+curl -H "Authorization: Bearer <service_account_token>" \
+  http://localhost:8004/aggregation/status/22222222-2222-2222-2222-222222222222
 # → {"status":"processing","progress_percent":79,"matched_count":2100,...}
 # → ...
 # → {"status":"completed","progress_percent":100,"output_file":"/app/data/aggregated/..._spin_matched.csv",...}
@@ -135,6 +139,11 @@ cat ./app/data/aggregated/*_spin_matched.csv
 │ Основной сервис │ │ NAT API         │ │ Файловая система│
 │ (PostgreSQL)    │ │ (внешний)       │ │ (CSV output)    │
 └─────────────────┘ └─────────────────┘ └─────────────────┘
+         │
+         ▼
+┌─────────────────┐
+│ Keycloak        │  ← JWT-валидация (общий realm с nat_request_intake)
+└─────────────────┘
 ```
 
 ### Структура проекта
@@ -145,22 +154,28 @@ nat_result_aggregator/
 │   ├── main.py                  # Точка входа FastAPI
 │   ├── core/
 │   │   ├── config.py            # Настройки (pydantic-settings)
+│   │   ├── keycloak.py          # Конфигурация Keycloak middleware
 │   │   ├── database.py          # Менеджер Informix (jaydebeapi)
 │   │   ├── database_main.py     # Менеджер PostgreSQL (asyncpg)
 │   │   └── logging.py           # Настройка логирования
-│   ├── adapters/
-│   │   └── informix_adapter.py  # Адаптер для SPIN3 (4 режима + batch matching)
 │   ├── features/
+│   │   ├── auth/                # Аутентификация (User, service deps)
+│   │   │   ├── schemas.py
+│   │   │   ├── dependencies.py
+│   │   │   ├── service_auth.py
+│   │   │   └── constants.py
 │   │   ├── spin/                # Эндпоинты для работы с Informix
 │   │   │   ├── router.py
 │   │   │   ├── service.py
 │   │   │   └── schemas.py
 │   │   └── aggregation/         # Модуль агрегации и SPIN matching
-│   │       ├── router.py        # /notify, /status/{id}, /trigger
+│   │       ├── router.py        # /notify, /status/{id}, /debug/*
 │   │       ├── service.py       # AggregationService
 │   │       ├── aggregator.py    # CSV-агрегация
 │   │       ├── client.py        # HTTP-клиент для NAT API
 │   │       └── models.py        # SQLAlchemy модель AggregationTask
+│   ├── adapters/
+│   │   └── informix_adapter.py  # Адаптер для SPIN3 (4 режима + batch matching)
 │   └── models/
 │       └── main_service/        # Модели БД основного сервиса
 │           ├── models.py        # NatIntake, NatBatch, NatTask
@@ -170,7 +185,10 @@ nat_result_aggregator/
 ├── app/data/
 │   ├── test_files/              # Входные тестовые файлы
 │   └── aggregated/              # Выходные CSV-файлы
-├── .env.real                    # Переменные окружения
+├── tests/
+│   └── test_service_auth.py     # Unit-тесты проверки service account
+├── .env.example                 # Шаблон переменных окружения
+├── .env.real                    # Переменные окружения (локально, не в git)
 ├── docker-compose.real.yml      # Конфигурация Docker
 ├── Dockerfile                   # Multi-stage сборка
 ├── pyproject.toml               # Зависимости Python (Poetry)
@@ -209,6 +227,17 @@ MAIN_DB_PASSWORD=apppasswordexample777
 NAT_API_BASE_URL=https://nat-api.example.com
 NAT_API_USER=operator@example.com
 NAT_API_TIMEOUT_SEC=15.0
+
+# === Keycloak (тот же realm, что и nat_request_intake) ===
+KEYCLOAK_URL=http://keycloak_service:8080
+KEYCLOAK_REALM=fastapi_keycloak_integration_realm
+KEYCLOAK_CLIENT_ID=nat_result_aggregator_client
+KEYCLOAK_CLIENT_SECRET=your-aggregator-client-secret
+
+KEYCLOAK_SWAGGER_CLIENT_ID=fastapi_keycloak_integration_swagger_client
+KEYCLOAK_SWAGGER_BASE_URL=http://localhost:8080
+
+BATCH_NOTIFY_CLIENT_ID=nat_batch_notify_worker_client
 ```
 
 ### Переменные окружения
@@ -232,6 +261,13 @@ NAT_API_TIMEOUT_SEC=15.0
 | `NAT_API_BASE_URL` | Базовый URL внешнего NAT API | `https://nat-api.example.com` | ✅ |
 | `NAT_API_USER` | Пользователь для NAT API | `operator@example.com` | ✅ |
 | `NAT_API_TIMEOUT_SEC` | Таймаут запросов к NAT API | `15.0` | ❌ (default) |
+| `KEYCLOAK_URL` | URL Keycloak (внутри Docker-сети) | `http://keycloak_service:8080` | ✅ |
+| `KEYCLOAK_REALM` | Realm Keycloak | `fastapi_keycloak_integration_realm` | ✅ |
+| `KEYCLOAK_CLIENT_ID` | Client ID backend-сервиса | `nat_result_aggregator_client` | ✅ |
+| `KEYCLOAK_CLIENT_SECRET` | Secret backend client | `your-aggregator-client-secret` | ✅ |
+| `KEYCLOAK_SWAGGER_CLIENT_ID` | Public client для Swagger OAuth | `fastapi_keycloak_integration_swagger_client` | ✅ |
+| `KEYCLOAK_SWAGGER_BASE_URL` | Внешний URL Keycloak для Swagger | `http://localhost:8080` | ✅ |
+| `BATCH_NOTIFY_CLIENT_ID` | Ожидаемый `azp` service account воркера | `nat_batch_notify_worker_client` | ❌ (default) |
 
 > \* *Можно заменить одной переменной `INFORMIX_URL` с полным JDBC-connection string.*
 
@@ -263,6 +299,9 @@ docker compose -f docker-compose.real.yml down -v --remove-orphans
 |------|------------|
 | `app_network` | Внутренняя сеть (изоляция) |
 | `nat_shared_network` | **Общая сеть** с основным сервисом для доступа к `app_db` и взаимодействия с `nat_batch_notify_worker_service` |
+| `nat_request_intake_keycloak_network` | **Сеть Keycloak** intake — доступ к `keycloak_service:8080` |
+
+> Сеть `keycloak_network` в compose-файле ссылается на `nat_request_intake_keycloak_network`. Keycloak должен быть запущен в intake (`container_name: keycloak_service`).
 
 ### Монтирование томов
 
@@ -282,6 +321,20 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
 
 ## 🔌 API Reference
 
+### Уровни доступа
+
+| Уровень | Эндпоинты | Требование |
+|---------|-----------|------------|
+| Публичные | `/`, `/spin/health`, `/docs`, `/openapi.json` | Без токена |
+| Аутентифицированные | `/spin/sessions/*`, `/spin/debug/*`, `/aggregation/debug/*` | `Authorization: Bearer <JWT>` |
+| Service account | `POST /aggregation/notify`, `GET /aggregation/status/{id}` | JWT + `azp=BATCH_NOTIFY_CLIENT_ID` + роль `service:batch-notify` |
+
+При отсутствии или невалидном токене — **401 Unauthorized**.
+
+Swagger UI (`/docs`) поддерживает OAuth2 login через Keycloak.
+
+---
+
 ### 🟢 Health Check
 
 ```http
@@ -297,6 +350,8 @@ GET /spin/health
 ---
 
 ### 🔍 Поиск сессий в SPIN3 (Informix)
+
+> **Требует JWT** в заголовке `Authorization: Bearer <token>`.
 
 #### Режим `mac_op` — поиск по MAC за текущий день
 ```http
@@ -341,9 +396,13 @@ GET /spin/sessions/login_inf?login=user@example.com&date_from=2026-01-01T00:00:0
 
 ### 📊 Агрегация NAT-файлов
 
+> Эндпоинты `/aggregation/notify` и `/aggregation/status/{id}` доступны только service account
+> `nat_batch_notify_worker_client` с ролью `service:batch-notify`.
+
 #### Уведомление о готовности batch'а (основной эндпоинт)
 ```http
 POST /aggregation/notify
+Authorization: Bearer <service_account_token>
 Content-Type: application/json
 
 {
@@ -380,9 +439,10 @@ Content-Type: application/json
 
 ---
 
-#### Polling статуса задачи (НОВЫЙ эндпоинт)
+#### Polling статуса задачи
 ```http
 GET /aggregation/status/{batch_id}
+Authorization: Bearer <service_account_token>
 ```
 
 **Ответ:**
@@ -406,19 +466,13 @@ GET /aggregation/status/{batch_id}
 | `completed` | Обработка завершена успешно, доступен `output_file` |
 | `failed` | Произошла ошибка, см. `error_message` |
 
-**Коды:** `200 OK` | `404 Not Found`
-
----
-
-#### Запуск агрегации вручную (для тестов)
-```http
-POST /aggregation/trigger/{batch_id}
-```
-Запускает агрегацию в фоне (через `BackgroundTasks`).
+**Коды:** `200 OK` | `401 Unauthorized` | `404 Not Found`
 
 ---
 
 #### Отладочные эндпоинты
+
+> **Требуют JWT** (любой валидный пользовательский или service token).
 
 | Endpoint | Описание |
 |----------|----------|
@@ -514,7 +568,8 @@ sequenceDiagram
 $batchId = "22222222-2222-2222-2222-222222222222"
 
 while ($true) {
-    $resp = curl -s -m 10 "http://localhost:8004/aggregation/status/$batchId" | ConvertFrom-Json
+    $resp = curl -s -m 10 -H "Authorization: Bearer $env:TOKEN" `
+      "http://localhost:8004/aggregation/status/$batchId" | ConvertFrom-Json
     
     $color = switch ($resp.status) {
         'completed' { 'Green' }
@@ -538,11 +593,15 @@ while ($true) {
 
 ```bash
 BATCH_ID="22222222-2222-2222-2222-222222222222"
+TOKEN="<service_account_token>"
 
 while true; do
-    STATUS=$(curl -s "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.status')
-    PROGRESS=$(curl -s "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.progress_percent')
-    MATCHED=$(curl -s "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.matched_count')
+    STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+      "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.status')
+    PROGRESS=$(curl -s -H "Authorization: Bearer $TOKEN" \
+      "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.progress_percent')
+    MATCHED=$(curl -s -H "Authorization: Bearer $TOKEN" \
+      "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.matched_count')
     
     echo "[$(date '+%H:%M:%S')] Status: $STATUS | Progress: $PROGRESS% | Matched: $MATCHED"
     
@@ -633,13 +692,13 @@ sequenceDiagram
     
     Main->>Main: Создаёт NatBatch (notified_at=NULL)
     Worker->>Main: Опрос БД: WHERE notified_at IS NULL
-    Worker->>SPIN: POST /aggregation/notify {batch_id}
+    Worker->>SPIN: POST /aggregation/notify {batch_id} + Bearer token
     SPIN-->>Worker: 202 Accepted + status_url
     
     Worker->>Main: UPDATE nat_batches SET notified_at=NOW()
     
     loop Polling
-        Worker->>SPIN: GET /aggregation/status/{batch_id}
+        Worker->>SPIN: GET /aggregation/status/{batch_id} + Bearer token
         SPIN-->>Worker: {status, progress_percent, output_file}
     end
     
@@ -663,10 +722,63 @@ sequenceDiagram
 ```bash
 curl -X POST "http://localhost:8004/aggregation/notify?force=true" \
   -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <service_account_token>" \
   -d '{"batch_id": "22222222-2222-2222-2222-222222222222"}'
 ```
 
 Параметр `force=true` удаляет старую запись в `aggregation_tasks` и запускает обработку с нуля.
+
+---
+
+## 🔐 Аутентификация (Keycloak)
+
+Сервис использует тот же Keycloak realm, что и `nat_request_intake`, через библиотеку `fastapi-keycloak-middleware`.
+
+### Архитектура
+
+```mermaid
+sequenceDiagram
+    participant Client as Клиент / Worker
+    participant KC as Keycloak
+    participant API as SPIN Service
+
+    Client->>KC: client_credentials / password grant
+    KC-->>Client: access_token (JWT)
+    Client->>API: Authorization: Bearer <token>
+    API->>KC: Валидация подписи (JWKS)
+    API-->>Client: 200 / 401 / 403
+```
+
+### Настройка в Keycloak (один раз)
+
+| Объект | Значение |
+|--------|----------|
+| Realm | `fastapi_keycloak_integration_realm` (общий с intake) |
+| Backend client | `nat_result_aggregator_client` (confidential) |
+| Service client | `nat_batch_notify_worker_client` |
+| Service role | `service:batch-notify` (назначить client `nat_batch_notify_worker_client`) |
+| Protocol mapper | Flat claim `roles` в access token (как для `service:email-poller` в intake) |
+
+### Проверка токена вручную
+
+```bash
+# Получить service account token (client_credentials)
+curl -X POST "http://localhost:8080/realms/fastapi_keycloak_integration_realm/protocol/openid-connect/token" \
+  -H "Content-Type: application/x-www-form-urlencoded" \
+  -d "grant_type=client_credentials" \
+  -d "client_id=nat_batch_notify_worker_client" \
+  -d "client_secret=<worker_secret>"
+
+# Использовать access_token из ответа
+export TOKEN="<access_token>"
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/main-db
+```
+
+### Unit-тесты
+
+```bash
+poetry run pytest tests/ -q
+```
 
 ---
 
@@ -675,11 +787,11 @@ curl -X POST "http://localhost:8004/aggregation/notify?force=true" \
 ### Полезные команды
 
 ```bash
-# Проверить подключение к БД
-curl http://localhost:8004/aggregation/debug/main-db
+# Проверить подключение к БД (требует JWT)
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/main-db
 
-# Посмотреть тестовые batch'и
-curl http://localhost:8004/aggregation/debug/batches
+# Посмотреть тестовые batch'и (требует JWT)
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/batches
 
 # Проверить доступность тестового файла
 curl http://localhost:8004/test-files/file1.csv
@@ -709,6 +821,8 @@ docker exec -it app_db psql -U app_user -d app_db -c \
 
 | Проблема | Возможная причина | Решение |
 |----------|-------------------|---------|
+| `401 Unauthorized` на всех эндпоинтах | Нет/просрочен токен, неверный realm | Получить новый токен через Keycloak; проверить `KEYCLOAK_*` в `.env.real` |
+| `401` на `/aggregation/notify` | Неверный `azp` или нет роли `service:batch-notify` | Проверить `BATCH_NOTIFY_CLIENT_ID` и назначение роли в Keycloak |
 | `/status` отвечает медленно или с `TimeoutError` | Пул соединений PostgreSQL исчерпан | Увеличить `pool_size` и `max_overflow` в `database_main.py` |
 | `Invalid IPv4 address: 0` в логах | В NAT-файле есть записи с пустым IP | Уже исправлено — IP нормализуется в `0` и пропускается |
 | `matched_count = 0` | В тестовой БД SPIN3 нет сессий для этих IP | Проверить `Using TEST lookup tables` в логах |
