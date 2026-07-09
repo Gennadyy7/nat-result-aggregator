@@ -1,6 +1,6 @@
 import asyncio
 import csv
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -255,7 +255,7 @@ class AggregationService:
         """Финализирует успешную задачу, сохраняя пути к обоим файлам."""
         update_data = {
             'status': 'completed',
-            'completed_at': datetime.utcnow(),
+            'completed_at': datetime.now(UTC),
             'aggregated_file_path': aggregated_file,
             'spin_matched_file_path': spin_matched_file,
             'total_lines': total_lines,
@@ -285,7 +285,7 @@ class AggregationService:
                 .where(AggregationTask.nat_batch_id == batch_id)
                 .values(
                     status='failed',
-                    completed_at=datetime.utcnow(),
+                    completed_at=datetime.now(UTC),
                     error_message=error,
                 )
             )
@@ -296,7 +296,7 @@ class AggregationService:
                     .where(AggregationTask.nat_batch_id == batch_id)
                     .values(
                         status='failed',
-                        completed_at=datetime.utcnow(),
+                        completed_at=datetime.now(UTC),
                         error_message=error,
                     )
                 )
