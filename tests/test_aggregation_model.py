@@ -8,8 +8,6 @@ os.environ.setdefault('KEYCLOAK_REALM', 'test-realm')
 os.environ.setdefault('KEYCLOAK_CLIENT_ID', 'test-client')
 os.environ.setdefault('KEYCLOAK_SWAGGER_CLIENT_ID', 'test-swagger-client')
 os.environ.setdefault('KEYCLOAK_SWAGGER_BASE_URL', 'http://localhost:8080')
-os.environ.setdefault('NAT_API_BASE_URL', 'https://nat-api.example.com')
-os.environ.setdefault('NAT_API_USER', 'operator@example.com')
 
 from sqlalchemy import DateTime
 

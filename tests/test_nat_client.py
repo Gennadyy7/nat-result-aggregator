@@ -11,9 +11,6 @@ os.environ.setdefault('KEYCLOAK_REALM', 'test-realm')
 os.environ.setdefault('KEYCLOAK_CLIENT_ID', 'test-client')
 os.environ.setdefault('KEYCLOAK_SWAGGER_CLIENT_ID', 'test-swagger-client')
 os.environ.setdefault('KEYCLOAK_SWAGGER_BASE_URL', 'http://localhost:8080')
-os.environ.setdefault('NAT_API_BASE_URL', 'https://nat-api.example.com')
-os.environ.setdefault('NAT_API_USER', 'operator@example.com')
-os.environ.setdefault('NAT_API_TIMEOUT_SEC', '15.0')
 
 from app.features.aggregation.client import NATClient
 
@@ -58,9 +55,3 @@ def test_download_file_raises_on_404(monkeypatch: pytest.MonkeyPatch) -> None:
             await client.download_file('http://example.com/missing.csv')
 
     asyncio.run(run())
-
-
-def test_nat_client_reads_timeout_from_settings() -> None:
-    client = NATClient()
-
-    assert client.timeout == 15.0

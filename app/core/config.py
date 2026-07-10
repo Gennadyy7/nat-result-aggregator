@@ -47,10 +47,6 @@ class Settings(BaseSettings):
     MAIN_DB_USER: str | None = None
     MAIN_DB_PASSWORD: str | None = None
 
-    NAT_API_BASE_URL: str
-    NAT_API_USER: str
-    NAT_API_TIMEOUT_SEC: float = 15.0
-
     KEYCLOAK_URL: str
     KEYCLOAK_REALM: str
     KEYCLOAK_CLIENT_ID: str

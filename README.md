@@ -223,11 +223,6 @@ MAIN_DB_NAME=app_db
 MAIN_DB_USER=app_user
 MAIN_DB_PASSWORD=apppasswordexample777
 
-# === NAT API (внешний сервис) ===
-NAT_API_BASE_URL=https://nat-api.example.com
-NAT_API_USER=operator@example.com
-NAT_API_TIMEOUT_SEC=15.0
-
 # === Keycloak (тот же realm, что и nat_request_intake) ===
 KEYCLOAK_URL=http://keycloak_service:8080
 KEYCLOAK_REALM=fastapi_keycloak_integration_realm
@@ -258,9 +253,6 @@ BATCH_NOTIFY_CLIENT_ID=nat_batch_notify_worker_client
 | `MAIN_DB_NAME` | Имя БД PostgreSQL | `app_db` | ✅ |
 | `MAIN_DB_USER` | Пользователь PostgreSQL | `app_user` | ✅ |
 | `MAIN_DB_PASSWORD` | Пароль PostgreSQL | `apppasswordexample777` | ✅ |
-| `NAT_API_BASE_URL` | Базовый URL внешнего NAT API | `https://nat-api.example.com` | ✅ |
-| `NAT_API_USER` | Пользователь для NAT API | `operator@example.com` | ✅ |
-| `NAT_API_TIMEOUT_SEC` | Таймаут запросов к NAT API | `15.0` | ❌ (default) |
 | `KEYCLOAK_URL` | URL Keycloak (внутри Docker-сети) | `http://keycloak_service:8080` | ✅ |
 | `KEYCLOAK_REALM` | Realm Keycloak | `fastapi_keycloak_integration_realm` | ✅ |
 | `KEYCLOAK_CLIENT_ID` | Client ID backend-сервиса | `nat_result_aggregator_client` | ✅ |
