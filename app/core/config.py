@@ -11,9 +11,18 @@ class Settings(BaseSettings):
         env_file_encoding='utf-8',
     )
 
-    APP_HOST: str = '0.0.0.0'
-    APP_PORT: int = 8002
-    APP_RELOAD: bool = False
+    APP_HOST: str = Field(
+        default='0.0.0.0',
+        validation_alias='NAT_RESULT_AGGREGATOR_APP_HOST',
+    )
+    APP_PORT: int = Field(
+        default=8002,
+        validation_alias='NAT_RESULT_AGGREGATOR_APP_PORT',
+    )
+    APP_RELOAD: bool = Field(
+        default=False,
+        validation_alias='NAT_RESULT_AGGREGATOR_APP_RELOAD',
+    )
     LOG_LEVEL: Literal['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'] = 'INFO'
 
     informix_url_env: str | None = Field(default=None, validation_alias='INFORMIX_URL')
@@ -29,6 +38,8 @@ class Settings(BaseSettings):
     INFORMIX_MAX_OVERFLOW: int = 10
     INFORMIX_POOL_RECYCLE: int = 3600
     INFORMIX_ECHO: bool = False
+
+    main_db_url_env: str | None = Field(default=None, validation_alias='DB_URL')
 
     MAIN_DB_HOST: str | None = None
     MAIN_DB_PORT: int = 5432
@@ -77,6 +88,9 @@ class Settings(BaseSettings):
 
     @model_validator(mode='after')
     def validate_main_db_config(self) -> Self:
+        if self.main_db_url_env:
+            return self
+
         missing = [
             name
             for name, value in {
@@ -90,7 +104,7 @@ class Settings(BaseSettings):
 
         if missing:
             raise ValueError(
-                f'Main DB configuration incomplete. '
+                f'Main DB configuration incomplete. DB_URL is not set. '
                 f'Required environment variables: {", ".join(missing)}'
             )
         return self
@@ -116,10 +130,17 @@ class Settings(BaseSettings):
 
     @property
     def MAIN_DB_URL(self) -> str:
+        if self.main_db_url_env:
+            return self.main_db_url_env
+
         return (
             f'postgresql+asyncpg://{self.MAIN_DB_USER}:{self.MAIN_DB_PASSWORD}'
             f'@{self.MAIN_DB_HOST}:{self.MAIN_DB_PORT}/{self.MAIN_DB_NAME}'
         )
+
+    @property
+    def DB_URL(self) -> str:
+        return self.MAIN_DB_URL
 
 
 settings = Settings()

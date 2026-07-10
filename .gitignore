@@ -14,6 +14,7 @@ var/
 data/
 db/
 scripts/
+tests/
 *.egg-info/
 .installed.cfg
 *.egg
