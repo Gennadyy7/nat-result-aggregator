@@ -126,7 +126,6 @@ class AggregationService:
         await self.update_task_status(batch_id, 'matching_spin')
 
         adapter = InformixSPINAdapter()
-        reference_date = datetime.now()
 
         rows_with_region: list[tuple[str, int, str]] = []
 
@@ -170,8 +169,6 @@ class AggregationService:
 
                     batch_results = adapter.find_sessions_by_ip_timestamp_batch(
                         ip_timestamp_pairs=batch_pairs,
-                        reference_date=reference_date,
-                        lookback_days=4,
                     )
 
                     for key, session in batch_results.items():

@@ -545,8 +545,6 @@ class InformixSPINAdapter:
     def find_sessions_by_ip_timestamp_batch(
         self,
         ip_timestamp_pairs: list[tuple[str, int]],  # [(ip_str, unix_timestamp), ...]
-        reference_date: datetime,
-        lookback_days: int = 4,
     ) -> dict[tuple[str, int], SpinSessionResult | None]:
         """
         Пакетный поиск сессий по IP+timestamp.
@@ -555,14 +553,17 @@ class InformixSPINAdapter:
         - последнюю сессию Start с timestamp <= заданного, ИЛИ
         - первую сессию Stop с timestamp >= заданного
 
+        Список таблиц для каждой записи определяется по дате записи (логика sqlSPIN3).
+
         Возвращает dict: {(ip, ts): result_or_none}
         """
         results: dict[tuple[str, int], SpinSessionResult | None] = {}
-
-        tables = self._get_lookup_tables(reference_date, lookback_days)
+        today = self._get_effective_now()
 
         for ip_str, unix_ts in ip_timestamp_pairs:
             ip_int = self._ip_to_int(ip_str)
+            record_date = datetime.fromtimestamp(unix_ts)
+            tables = self._get_lookup_tables_for_record(record_date, today=today)
             found = False
 
             for table_name in tables:
@@ -581,41 +582,77 @@ class InformixSPINAdapter:
 
         return results
 
-    def _get_lookup_tables(
+    def _get_lookup_tables_for_record(
         self,
-        reference_date: datetime,
-        lookback_days: int,
+        record_date: datetime,
+        today: datetime | None = None,
     ) -> list[str]:
         """
-        Возвращает список таблиц SPIN3 для поиска с учётом lookback_days.
-        Логика как в Java: текущий месяц → дневные, прошлые → месячные.
+        Определяет таблицы SPIN3 для одной NAT-записи (порт sqlSPIN3 из Java).
+
+        Ветка 1: _day >= 4 и месяц записи == текущий месяц
+            → дневные o_spin_3:sb_d{_day} .. sb_d{_day-3}
+
+        Ветка 2: _day >= 4 и месяц записи != текущий месяц
+            → месячная spin_3_{year}:sb_m{month} месяца записи
+
+        Ветка 3: сегодня 1–3-е число (day < 4)
+            → дневные от _day до 1, затем месячная предыдущего месяца
+
+        Fallback: запись в текущем месяце с _day < 4 при today >= 4
+            → дневная таблица дня записи (пробел в Java, нужен на практике)
         """
-        tables: list[str] = []
-        now = self._get_effective_now()
+        today = today or self._get_effective_now()
 
-        # В тестовом режиме сдвигаем reference_date на 2025 год,
-        # чтобы код искал в тестовых БД o_spin_3 (дни) и spin_3_2025 (месяцы)
         if os.getenv('SPIN_TEST_MODE', '').lower() == 'true':
-            reference_date = reference_date.replace(year=2025)
-            logger.info(
-                f'TEST MODE: Effective "now" is {now.date()}, reference_date is {reference_date.date()}'
-            )
+            record_date = record_date.replace(year=2025)
 
-        for day_offset in range(lookback_days):
-            target_date = reference_date - timedelta(days=day_offset)
-            year, month, day = target_date.year, target_date.month, target_date.day
+        record_day = record_date.day
+        record_month = record_date.month
+        record_year = record_date.year
 
-            if year == now.year and month == now.month:
+        today_day = today.day
+        monthreal = today.month
+
+        tables: list[str] = []
+
+        if record_day >= 4 and monthreal == record_month:
+            for offset in range(4):
+                day = record_day - offset
+                if day < 1:
+                    break
                 table = f'o_spin_3:sb_d{day:02d}'
-                logger.debug(f'Using daily table {table} for {target_date.date()}')
-            else:
-                table = f'spin_3_{year}:sb_m{month:02d}'
-                logger.debug(f'Using monthly table {table} for {target_date.date()}')
+                if table not in tables:
+                    tables.append(table)
 
-            if table not in tables:
-                tables.append(table)
+        elif record_day >= 4 and monthreal != record_month:
+            tables.append(f'spin_3_{record_year}:sb_m{record_month:02d}')
 
-        logger.info(f'Using lookup tables: {tables}')
+        elif today_day < 4:
+            for day in range(record_day, 0, -1):
+                table = f'o_spin_3:sb_d{day:02d}'
+                if table not in tables:
+                    tables.append(table)
+
+            prev_month = record_month - 1
+            prev_year = record_year
+            if prev_month < 1:
+                prev_month = 12
+                prev_year -= 1
+            tables.append(f'spin_3_{prev_year}:sb_m{prev_month:02d}')
+
+        elif monthreal == record_month:
+            tables.append(f'o_spin_3:sb_d{record_day:02d}')
+
+        else:
+            tables.append(f'spin_3_{record_year}:sb_m{record_month:02d}')
+
+        logger.debug(
+            'Lookup tables for record_date={} today={}: {}',
+            record_date.date(),
+            today.date(),
+            tables,
+        )
         return tables
 
     def _find_single_session(
