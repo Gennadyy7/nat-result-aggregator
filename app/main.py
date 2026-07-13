@@ -1,4 +1,6 @@
 import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -23,10 +25,24 @@ from app.features.spin.router import (
 
 logger = get_logger(__name__)
 
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    setup_logging()
+    logger.info('Starting SPIN Service')
+    await asyncio.to_thread(informix_manager.init)
+    await main_db_manager.init()
+    yield
+    logger.info('Shutting down SPIN Service')
+    await asyncio.to_thread(informix_manager.close)
+    await main_db_manager.close()
+
+
 app = FastAPI(
     title='SPIN Service',
     description='Сервис для работы с SPIN3 (Informix)',
     version='0.1.0',
+    lifespan=lifespan,
 )
 
 setup_keycloak_middleware(
@@ -60,21 +76,6 @@ app.include_router(aggregation_service_router)
 TEST_FILES_DIR = Path('/app/data/test_files')
 TEST_FILES_DIR.mkdir(parents=True, exist_ok=True)
 app.mount('/test-files', StaticFiles(directory=str(TEST_FILES_DIR)), name='test-files')
-
-
-@app.on_event('startup')
-async def startup_event() -> None:
-    setup_logging()
-    logger.info('Starting SPIN Service')
-    await asyncio.to_thread(informix_manager.init)
-    await main_db_manager.init()
-
-
-@app.on_event('shutdown')
-async def shutdown_event() -> None:
-    logger.info('Shutting down SPIN Service')
-    await asyncio.to_thread(informix_manager.close)
-    await main_db_manager.close()
 
 
 @app.get('/')

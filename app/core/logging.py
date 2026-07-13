@@ -3,6 +3,8 @@ from typing import TYPE_CHECKING
 
 from loguru import logger
 
+from app.core.config import settings
+
 if TYPE_CHECKING:
     from loguru import Logger
 
@@ -18,10 +20,10 @@ def setup_logging() -> None:
             '<cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - '
             '<level>{message}</level>'
         ),
-        level='DEBUG',
+        level=settings.LOG_LEVEL,
         colorize=True,
         backtrace=True,
-        diagnose=True,
+        diagnose=settings.LOG_LEVEL == 'DEBUG',
     )
 
 
