@@ -554,31 +554,52 @@ class InformixSPINAdapter:
         - первую сессию Stop с timestamp >= заданного
 
         Список таблиц для каждой записи определяется по дате записи (логика sqlSPIN3).
+        Поиск идёт волнами по таблицам: сначала первая таблица для всех записей,
+        затем вторая для оставшихся без результата и т.д.
 
         Возвращает dict: {(ip, ts): result_or_none}
         """
-        results: dict[tuple[str, int], SpinSessionResult | None] = {}
         today = self._get_effective_now()
+        pending: dict[tuple[str, int], list[str]] = {}
 
         for ip_str, unix_ts in ip_timestamp_pairs:
-            ip_int = self._ip_to_int(ip_str)
             record_date = datetime.fromtimestamp(unix_ts)
-            tables = self._get_lookup_tables_for_record(record_date, today=today)
-            found = False
+            pending[(ip_str, unix_ts)] = self._get_lookup_tables_for_record(
+                record_date, today=today
+            )
 
-            for table_name in tables:
-                result = self._find_single_session(
-                    table_name=table_name,
-                    ip_int=ip_int,
-                    target_timestamp=unix_ts,
+        results: dict[tuple[str, int], SpinSessionResult | None] = {}
+        if not pending:
+            return results
+
+        max_rounds = max(len(tables) for tables in pending.values())
+
+        for round_idx in range(max_rounds):
+            by_table: dict[str, list[tuple[tuple[str, int], int, int]]] = {}
+
+            for key, tables in pending.items():
+                if key in results or round_idx >= len(tables):
+                    continue
+                table_name = tables[round_idx]
+                ip_str, unix_ts = key
+                by_table.setdefault(table_name, []).append(
+                    (key, self._ip_to_int(ip_str), unix_ts)
                 )
-                if result:
-                    results[(ip_str, unix_ts)] = result
-                    found = True
-                    break
 
-            if not found:
-                results[(ip_str, unix_ts)] = None
+            for table_name, items in by_table.items():
+                for key, ip_int, unix_ts in items:
+                    if key in results:
+                        continue
+                    result = self._find_single_session(
+                        table_name=table_name,
+                        ip_int=ip_int,
+                        target_timestamp=unix_ts,
+                    )
+                    if result:
+                        results[key] = result
+
+        for key in pending:
+            results.setdefault(key, None)
 
         return results
 
@@ -655,6 +676,46 @@ class InformixSPINAdapter:
         )
         return tables
 
+    @staticmethod
+    def _build_session_match_sql(table_name: str) -> str:
+        """Один запрос: Start (max ts <= target) или Stop (min ts >= target)."""
+        if not all(c.isalnum() or c in ('_', ':') for c in table_name):
+            raise ValueError(f'Invalid table name: {table_name}')
+
+        return f"""
+            SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+            FROM {table_name}
+            WHERE framed_ip = ?
+              AND (
+                (status_type = 'Start' AND timestamp <= ?)
+                OR
+                (status_type = 'Stop' AND timestamp >= ?)
+              )
+            ORDER BY
+                CASE status_type WHEN 'Start' THEN 0 ELSE 1 END,
+                CASE status_type WHEN 'Start' THEN -timestamp ELSE timestamp END
+        """
+
+    @staticmethod
+    def _pick_best_session_row(
+        rows: list[tuple[object, ...]],
+    ) -> tuple[object, ...] | None:
+        """
+        Выбирает лучшую строку по правилу sqlSPIN3 (для тестов и верификации SQL).
+        Start с max timestamp, иначе Stop с min timestamp.
+        """
+        starts = [
+            row for row in rows if InformixSPINAdapter.safe_str(row[3]) == 'Start'
+        ]
+        if starts:
+            return max(starts, key=lambda row: InformixSPINAdapter.safe_int(row[2]))
+
+        stops = [row for row in rows if InformixSPINAdapter.safe_str(row[3]) == 'Stop']
+        if stops:
+            return min(stops, key=lambda row: InformixSPINAdapter.safe_int(row[2]))
+
+        return None
+
     def _find_single_session(
         self,
         table_name: str,
@@ -663,44 +724,20 @@ class InformixSPINAdapter:
     ) -> SpinSessionResult | None:
         """
         Поиск одной сессии в одной таблице по IP+timestamp.
-        Возвращает None, если не найдено.
+        Start и Stop извлекаются одним запросом (приоритет Start как в Java).
         """
         conn = self._get_connection()
 
         try:
-            cursor_start = conn.cursor()
+            sql = self._build_session_match_sql(table_name)
+            cursor = conn.cursor()
             try:
-                sql_start = f"""
-                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                    FROM {table_name}
-                    WHERE framed_ip = ?
-                    AND status_type = 'Start'
-                    AND timestamp <= ?
-                    ORDER BY timestamp DESC
-                """
-                cursor_start.execute(sql_start, [ip_int, target_timestamp])
-                row = cursor_start.fetchone()
+                cursor.execute(sql, [ip_int, target_timestamp, target_timestamp])
+                row = cursor.fetchone()
                 if row:
                     return self._format_session_result(row)
             finally:
-                cursor_start.close()
-
-            cursor_stop = conn.cursor()
-            try:
-                sql_stop = f"""
-                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                    FROM {table_name}
-                    WHERE framed_ip = ?
-                    AND status_type = 'Stop'
-                    AND timestamp >= ?
-                    ORDER BY timestamp ASC
-                """
-                cursor_stop.execute(sql_stop, [ip_int, target_timestamp])
-                row = cursor_stop.fetchone()
-                if row:
-                    return self._format_session_result(row)
-            finally:
-                cursor_stop.close()
+                cursor.close()
 
             return None
 
