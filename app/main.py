@@ -6,13 +6,11 @@ from pathlib import Path
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi_keycloak_middleware import setup_keycloak_middleware
 import uvicorn
 
 from app.core.config import settings
 from app.core.database import informix_manager
 from app.core.database_main import main_db_manager
-from app.core.keycloak import get_keycloak_config, map_user
 from app.core.logging import get_logger, setup_logging
 from app.features.aggregation.router import (
     debug_router as aggregation_debug_router,
@@ -29,6 +27,10 @@ logger = get_logger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     setup_logging()
+    if not settings.KEYCLOAK_ENABLED:
+        logger.warning(
+            'KEYCLOAK_ENABLED=false: authentication is disabled, using local dev user'
+        )
     logger.info('Starting SPIN Service')
     await asyncio.to_thread(informix_manager.init)
     await main_db_manager.init()
@@ -45,19 +47,24 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-setup_keycloak_middleware(
-    app,
-    keycloak_configuration=get_keycloak_config(),
-    user_mapper=map_user,
-    exclude_patterns=[
-        '^/$',
-        '/spin/health',
-        '/docs',
-        '/openapi.json',
-    ],
-    add_swagger_auth=True,
-    swagger_openId_base_url=settings.KEYCLOAK_SWAGGER_BASE_URL,
-)
+if settings.KEYCLOAK_ENABLED:
+    from fastapi_keycloak_middleware import setup_keycloak_middleware
+
+    from app.core.keycloak import get_keycloak_config, map_user
+
+    setup_keycloak_middleware(
+        app,
+        keycloak_configuration=get_keycloak_config(),
+        user_mapper=map_user,
+        exclude_patterns=[
+            '^/$',
+            '/spin/health',
+            '/docs',
+            '/openapi.json',
+        ],
+        add_swagger_auth=True,
+        swagger_openId_base_url=settings.KEYCLOAK_SWAGGER_BASE_URL,
+    )
 
 app.add_middleware(
     CORSMiddleware,

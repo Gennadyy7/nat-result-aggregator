@@ -2,10 +2,10 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse, Response
-from fastapi_keycloak_middleware import get_user
 
 from app.adapters.informix_adapter import InformixSPINAdapter
 from app.core.database import informix_manager
+from app.features.auth.dependencies import get_user
 from app.features.spin.schemas import RadiusSession
 from app.features.spin.service import spin_service
 

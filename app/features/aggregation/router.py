@@ -5,12 +5,14 @@ from typing import cast
 from uuid import UUID
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
-from fastapi_keycloak_middleware import get_user
 from pydantic import BaseModel
 from sqlalchemy import func, select
 
 from app.core.database_main import main_db_manager
-from app.features.auth.dependencies import require_batch_notify_service
+from app.features.auth.dependencies import (
+    get_user,
+    require_batch_notify_service,
+)
 from app.models.main_service.models import NatBatch, NatIntake, NatTask
 
 from .models import AggregationTask

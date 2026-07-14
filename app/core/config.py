@@ -47,15 +47,42 @@ class Settings(BaseSettings):
     MAIN_DB_USER: str | None = None
     MAIN_DB_PASSWORD: str | None = None
 
-    KEYCLOAK_URL: str
-    KEYCLOAK_REALM: str
-    KEYCLOAK_CLIENT_ID: str
+    KEYCLOAK_ENABLED: bool = True
+
+    KEYCLOAK_URL: str = ''
+    KEYCLOAK_REALM: str = ''
+    KEYCLOAK_CLIENT_ID: str = ''
     KEYCLOAK_CLIENT_SECRET: str | None = None
 
-    KEYCLOAK_SWAGGER_CLIENT_ID: str
-    KEYCLOAK_SWAGGER_BASE_URL: str
+    KEYCLOAK_SWAGGER_CLIENT_ID: str = ''
+    KEYCLOAK_SWAGGER_BASE_URL: str = ''
 
     BATCH_NOTIFY_CLIENT_ID: str = 'nat_batch_notify_worker_client'
+
+    @model_validator(mode='after')
+    def validate_keycloak_config(self) -> Self:
+        if not self.KEYCLOAK_ENABLED:
+            return self
+
+        missing = [
+            name
+            for name, value in {
+                'KEYCLOAK_URL': self.KEYCLOAK_URL,
+                'KEYCLOAK_REALM': self.KEYCLOAK_REALM,
+                'KEYCLOAK_CLIENT_ID': self.KEYCLOAK_CLIENT_ID,
+                'KEYCLOAK_SWAGGER_CLIENT_ID': self.KEYCLOAK_SWAGGER_CLIENT_ID,
+                'KEYCLOAK_SWAGGER_BASE_URL': self.KEYCLOAK_SWAGGER_BASE_URL,
+            }.items()
+            if not value
+        ]
+
+        if missing:
+            raise ValueError(
+                'Keycloak configuration incomplete. KEYCLOAK_ENABLED=true requires: '
+                f'{", ".join(missing)}'
+            )
+
+        return self
 
     @model_validator(mode='after')
     def validate_informix_config(self) -> Self:
