@@ -193,51 +193,50 @@ async def _run_aggregation_background(batch_id: UUID, output_dir: Path) -> None:
             else 0
         )
 
-        final_spin_file = None
+        if split_files and isinstance(split_files, list) and split_files:
+            agg_paths = [p for p in split_files if isinstance(p, str)]
+        elif aggregated_file and isinstance(aggregated_file, str):
+            agg_paths = [aggregated_file]
+        else:
+            logger.error(f'No output file found for batch {batch_id}')
+            await service.fail_task(batch_id, 'No aggregated output file found')
+            return
+
+        logger.info(f'Processing {len(agg_paths)} aggregated file(s) for SPIN matching')
+
+        output_files: list[dict[str, object]] = []
         total_matched = 0
 
-        if split_files and isinstance(split_files, list) and split_files:
-            logger.info(
-                f'Processing {len(split_files)} split file(s) for SPIN matching'
-            )
-            for file_path in split_files:
-                logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
+        for index, file_path in enumerate(agg_paths, start=1):
+            logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
 
-                spin_result = await service.match_with_spin3(
-                    input_file=file_path,
-                    batch_id=batch_id,
-                )
-
-                output_file_raw = spin_result.get('output_file')
-                if isinstance(output_file_raw, str):
-                    final_spin_file = output_file_raw
-
-                matched_raw = spin_result.get('matched', 0)
-                if isinstance(matched_raw, int):
-                    total_matched += matched_raw
-
-                logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
-
-        elif aggregated_file and isinstance(aggregated_file, str):
             spin_result = await service.match_with_spin3(
-                input_file=aggregated_file,
+                input_file=file_path,
                 batch_id=batch_id,
             )
+
             output_file_raw = spin_result.get('output_file')
-            if isinstance(output_file_raw, str):
-                final_spin_file = output_file_raw
+            if not isinstance(output_file_raw, str) or not output_file_raw:
+                raise ValueError(
+                    f'SPIN matching produced no output file for {Path(file_path).name}'
+                )
 
             matched_raw = spin_result.get('matched', 0)
             if isinstance(matched_raw, int):
-                total_matched = matched_raw
-        else:
-            logger.error(f'No output file found for batch {batch_id}')
-            return
+                total_matched += matched_raw
+
+            output_files.append(
+                {
+                    'index': index,
+                    'aggregated_path': file_path,
+                    'spin_matched_path': output_file_raw,
+                }
+            )
+            logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
 
         await service.finalize_task(
             batch_id=batch_id,
-            aggregated_file=aggregated_file,
-            spin_matched_file=final_spin_file,
+            output_files=output_files,
             total_lines=total_lines,
             matched_count=total_matched,
         )
@@ -269,16 +268,13 @@ async def get_aggregation_status(batch_id: UUID) -> dict[str, object]:
             'completed_at': result.completed_at.isoformat()
             if result.completed_at
             else None,
+            'output_files': result.output_files or [],
         }
 
         if result.matched_count is not None:
             response_data['matched_count'] = result.matched_count
         if result.total_to_match is not None:
             response_data['total_to_match'] = result.total_to_match
-        if result.aggregated_file_path:
-            response_data['aggregated_file'] = result.aggregated_file_path
-        if result.spin_matched_file_path:
-            response_data['spin_matched_file'] = result.spin_matched_file_path
         if result.error_message:
             response_data['error'] = result.error_message
 

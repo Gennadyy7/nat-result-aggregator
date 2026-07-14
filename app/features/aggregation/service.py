@@ -1,6 +1,7 @@
 import asyncio
 import csv
 from datetime import UTC, datetime
+from io import StringIO
 from pathlib import Path
 from typing import cast
 from uuid import UUID
@@ -129,20 +130,37 @@ class AggregationService:
 
         rows_with_region: list[tuple[str, int, str]] = []
 
-        with open(input_file, encoding='utf-8-sig') as f:
-            reader = csv.reader(f, delimiter=';')
-            for row in reader:
-                if len(row) >= 8:
-                    try:
-                        ts_str = row[0].strip()
-                        ip = row[1].strip().strip('"')
-                        region = row[7].strip().strip('"') if len(row) > 7 else '6'
-                        dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
-                        unix_ts = int(dt.timestamp())
-                        rows_with_region.append((ip, unix_ts, region))
-                    except Exception as e:
-                        logger.warning(f'Skipping malformed row: {row} ({e})')
-                        continue
+        raw = Path(input_file).read_bytes()
+        text: str | None = None
+        used_encoding: str | None = None
+        for encoding in ('utf-8-sig', 'cp1251'):
+            try:
+                text = raw.decode(encoding)
+                used_encoding = encoding
+                break
+            except UnicodeDecodeError:
+                continue
+
+        if text is None:
+            raise ValueError(f'Unable to decode {input_file} as utf-8-sig or cp1251')
+
+        logger.info(
+            f'Reading aggregated file {Path(input_file).name} with encoding={used_encoding}'
+        )
+
+        reader = csv.reader(StringIO(text), delimiter=';')
+        for row in reader:
+            if len(row) >= 8:
+                try:
+                    ts_str = row[0].strip()
+                    ip = row[1].strip().strip('"')
+                    region = row[7].strip().strip('"') if len(row) > 7 else '6'
+                    dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
+                    unix_ts = int(dt.timestamp())
+                    rows_with_region.append((ip, unix_ts, region))
+                except Exception as e:
+                    logger.warning(f'Skipping malformed row: {row} ({e})')
+                    continue
 
         if not rows_with_region:
             logger.warning(f'No valid rows found in {input_file}')
@@ -244,17 +262,26 @@ class AggregationService:
     async def finalize_task(
         self,
         batch_id: UUID,
-        aggregated_file: str | None,
-        spin_matched_file: str | None,
+        output_files: list[dict[str, object]],
         total_lines: int,
         matched_count: int,
     ) -> None:
-        """Финализирует успешную задачу, сохраняя пути к обоим файлам."""
+        """Финализирует успешную задачу, сохраняя полный список output_files."""
+        if not output_files:
+            raise ValueError('output_files must not be empty on finalize')
+
+        for i, item in enumerate(output_files):
+            if item.get('index') is None:
+                raise ValueError(f'output_files[{i}] missing index')
+            if not item.get('aggregated_path') or not item.get('spin_matched_path'):
+                raise ValueError(
+                    f'output_files[{i}] must have aggregated_path and spin_matched_path'
+                )
+
         update_data = {
             'status': 'completed',
             'completed_at': datetime.now(UTC),
-            'aggregated_file_path': aggregated_file,
-            'spin_matched_file_path': spin_matched_file,
+            'output_files': output_files,
             'total_lines': total_lines,
             'matched_count': matched_count,
         }
@@ -332,9 +359,11 @@ class AggregationService:
     async def _save_task_result(
         self, task: AggregationTask, stats: dict[str, object]
     ) -> None:
+        """Сохраняет прогресс после агрегации. Пути файлов пишутся только в finalize_task."""
+        processed_lines = cast(int, stats['processed_lines'])
+
         if self.db is not None:
-            task.aggregated_file_path = cast(str, stats['output_path'])
-            task.total_lines = cast(int, stats['processed_lines'])
+            task.total_lines = processed_lines
             await self.db.commit()
         else:
             async with main_db_manager.get_session() as db:
@@ -345,6 +374,5 @@ class AggregationService:
                 )
                 existing = result.scalar_one_or_none()
                 if existing:
-                    existing.aggregated_file_path = cast(str, stats['output_path'])
-                    existing.total_lines = cast(int, stats['processed_lines'])
+                    existing.total_lines = processed_lines
                     await db.commit()

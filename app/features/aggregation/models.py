@@ -1,7 +1,8 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Integer, String, Uuid, func
+from sqlalchemy import DateTime, Integer, String, Uuid, func, text
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.core.database_main import MainBase as Base
@@ -39,13 +40,16 @@ class AggregationTask(Base):
         DateTime(timezone=True),
         nullable=True,
     )
-    aggregated_file_path: Mapped[str | None] = mapped_column(
-        String, nullable=True, comment='Путь к агрегированному файлу'
-    )
-    spin_matched_file_path: Mapped[str | None] = mapped_column(
-        String,
-        nullable=True,
-        comment='Путь к итоговому файлу после сопоставления с SPIN3',
+    output_files: Mapped[list[dict[str, object]]] = mapped_column(
+        JSONB,
+        nullable=False,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        comment=(
+            'Выходные файлы задачи: '
+            '[{index, aggregated_path, spin_matched_path}, ...]. '
+            'Без сплита — один элемент; со сплитом — по элементу на каждый part'
+        ),
     )
     total_lines: Mapped[int] = mapped_column(Integer, default=0)
     error_message: Mapped[str | None] = mapped_column(String, nullable=True)
