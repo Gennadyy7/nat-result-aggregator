@@ -46,8 +46,10 @@ class AggregationTask(Base):
         default=list,
         server_default=text("'[]'::jsonb"),
         comment=(
-            'Выходные файлы задачи: '
+            'Файлы задачи: '
             '[{index, aggregated_path, spin_matched_path}, ...]. '
+            'NAT: заполняется в finalize. Manual upload: main заранее пишет '
+            'aggregated_path (spin_matched_path=null), после SPIN — оба пути. '
             'Без сплита — один элемент; со сплитом — по элементу на каждый part'
         ),
     )

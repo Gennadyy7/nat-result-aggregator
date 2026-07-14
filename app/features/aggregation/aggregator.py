@@ -111,6 +111,57 @@ class ResultAggregator:
 
         return stats
 
+    def prepare_paths_for_matching(
+        self,
+        input_path: Path,
+        batch_id: str,
+    ) -> list[str]:
+        """
+        Готовит пути для SPIN: при размере > 300 MB режет файл на части
+        (та же логика, что после агрегации NAT).
+        """
+        if not input_path.exists():
+            raise FileNotFoundError(f'Input file not found: {input_path}')
+
+        file_size = input_path.stat().st_size
+        if file_size <= MAX_FILE_SIZE_BYTES:
+            return [str(input_path)]
+
+        logger.warning(
+            f'FILE SIZE EXCEEDED: {input_path.name} = {file_size / 1024 / 1024:.2f} MB '
+            f'(limit: {MAX_FILE_SIZE_BYTES / 1024 / 1024:.0f} MB). Splitting into parts...'
+        )
+
+        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        split_result = self._split_large_file(
+            input_path=input_path,
+            batch_id=batch_id,
+            timestamp=timestamp,
+        )
+
+        if not split_result.get('success'):
+            raise ValueError(
+                f'Failed to split large file: {split_result.get("error", "unknown")}'
+            )
+
+        chunks = split_result.get('chunks', [])
+        if not isinstance(chunks, list) or not chunks:
+            raise ValueError('File split produced no chunks')
+
+        chunk_paths = [str(c) for c in chunks if isinstance(c, str)]
+        if not chunk_paths:
+            raise ValueError('File split produced no valid chunk paths')
+
+        logger.info(
+            f'FILE SPLIT COMPLETE: {input_path.name} → {len(chunk_paths)} parts:\n'
+            + '\n'.join(
+                f'   • {Path(c).name} ({Path(c).stat().st_size / 1024 / 1024:.2f} MB)'
+                for c in chunk_paths
+            )
+        )
+        input_path.unlink(missing_ok=True)
+        return chunk_paths
+
     def _split_large_file(
         self,
         input_path: Path,

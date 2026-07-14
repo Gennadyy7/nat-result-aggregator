@@ -259,6 +259,120 @@ class AggregationService:
             'skipped_count': skipped_count,
         }
 
+    async def get_task(self, batch_id: UUID) -> AggregationTask | None:
+        """Возвращает AggregationTask по batch_id или None."""
+        async with main_db_manager.get_session() as db:
+            result = await db.execute(
+                select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
+            )
+            return result.scalar_one_or_none()
+
+    @staticmethod
+    def extract_aggregated_paths(
+        output_files: list[dict[str, object]] | None,
+    ) -> list[str]:
+        """Достаёт aggregated_path из prefilled / итоговых output_files."""
+        if not output_files:
+            return []
+
+        paths: list[str] = []
+        for item in output_files:
+            path = item.get('aggregated_path')
+            if isinstance(path, str) and path.strip():
+                paths.append(path.strip())
+        return paths
+
+    def resolve_under_output_dir(self, path_str: str) -> Path:
+        """Проверяет, что путь существует и лежит внутри output_dir."""
+        path = Path(path_str).resolve()
+        output_resolved = self.output_dir.resolve()
+        if not path.is_relative_to(output_resolved):
+            raise ValueError(
+                f'Path is outside output directory: {path_str} '
+                f'(expected under {output_resolved})'
+            )
+        if not path.is_file():
+            raise FileNotFoundError(f'Aggregated file not found: {path}')
+        return path
+
+    async def prepare_spin_input_paths(
+        self,
+        batch_id: UUID,
+        source_paths: list[str],
+    ) -> list[str]:
+        """
+        Готовит список файлов для SPIN (включая split >300 MB).
+        При нескольких source_paths (уже parts) — без повторного split каждого,
+        если каждый уже ≤ лимита.
+        """
+        prepared: list[str] = []
+        for path_str in source_paths:
+            resolved = self.resolve_under_output_dir(path_str)
+            prepared.extend(
+                self.aggregator.prepare_paths_for_matching(resolved, str(batch_id))
+            )
+        return prepared
+
+    @staticmethod
+    def count_csv_lines(file_path: str) -> int:
+        raw = Path(file_path).read_bytes()
+        for encoding in ('utf-8-sig', 'cp1251'):
+            try:
+                text = raw.decode(encoding)
+                break
+            except UnicodeDecodeError:
+                continue
+        else:
+            raise ValueError(f'Unable to decode {file_path} as utf-8-sig or cp1251')
+        return sum(1 for line in text.splitlines() if line.strip())
+
+    async def run_spin_matching_on_paths(
+        self,
+        batch_id: UUID,
+        agg_paths: list[str],
+        total_lines: int,
+    ) -> None:
+        """Сопоставляет список aggregated-файлов с SPIN и финализирует задачу."""
+        if not agg_paths:
+            raise ValueError('No aggregated paths for SPIN matching')
+
+        output_files: list[dict[str, object]] = []
+        total_matched = 0
+
+        for index, file_path in enumerate(agg_paths, start=1):
+            logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
+
+            spin_result = await self.match_with_spin3(
+                input_file=file_path,
+                batch_id=batch_id,
+            )
+
+            output_file_raw = spin_result.get('output_file')
+            if not isinstance(output_file_raw, str) or not output_file_raw:
+                raise ValueError(
+                    f'SPIN matching produced no output file for {Path(file_path).name}'
+                )
+
+            matched_raw = spin_result.get('matched', 0)
+            if isinstance(matched_raw, int):
+                total_matched += matched_raw
+
+            output_files.append(
+                {
+                    'index': index,
+                    'aggregated_path': file_path,
+                    'spin_matched_path': output_file_raw,
+                }
+            )
+            logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
+
+        await self.finalize_task(
+            batch_id=batch_id,
+            output_files=output_files,
+            total_lines=total_lines,
+            matched_count=total_matched,
+        )
+
     async def finalize_task(
         self,
         batch_id: UUID,
