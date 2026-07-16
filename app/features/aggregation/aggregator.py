@@ -19,6 +19,59 @@ class ResultAggregator:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+    def sanitize_aggregated_file(self, input_path: Path) -> Path:
+        """
+        Пропускает невалидные строки (как _correct_line при агрегации)
+        и перезаписывает файл только валидными строками.
+        """
+        raw = input_path.read_bytes()
+        try:
+            text_content = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            text_content = raw.decode('cp1251')
+
+        total_lines = 0
+        processed_lines = 0
+        temp_path = input_path.with_name(
+            f'{input_path.stem}.sanitizing{input_path.suffix}'
+        )
+
+        with open(temp_path, 'w', encoding='utf-8-sig', newline='') as outfile:
+            writer = csv.writer(
+                outfile,
+                delimiter=';',
+                quoting=csv.QUOTE_MINIMAL,
+            )
+
+            for line in text_content.splitlines():
+                total_lines += 1
+                corrected_row = self._correct_line(line.strip())
+                if corrected_row is not None:
+                    writer.writerow(corrected_row)
+                    processed_lines += 1
+
+        if processed_lines == 0:
+            temp_path.unlink(missing_ok=True)
+            self._raise_if_no_valid_lines(
+                processed_lines, total_lines, source=input_path.name
+            )
+
+        temp_path.replace(input_path)
+        logger.info(
+            f'Sanitized {input_path.name}: {processed_lines}/{total_lines} lines kept'
+        )
+        return input_path
+
+    def _raise_if_no_valid_lines(
+        self,
+        processed_lines: int,
+        total_lines: int,
+        *,
+        source: str,
+    ) -> None:
+        if processed_lines == 0:
+            raise ValueError(f'No valid lines in {source} (0/{total_lines} processed)')
+
     async def aggregate_files(
         self,
         batch_id: str,
@@ -54,6 +107,14 @@ class ResultAggregator:
                     if corrected_row is not None:
                         writer.writerow(corrected_row)
                         processed_lines += 1
+
+        if processed_lines == 0:
+            output_path.unlink(missing_ok=True)
+            self._raise_if_no_valid_lines(
+                processed_lines,
+                total_lines,
+                source=f'batch {batch_id}',
+            )
 
         file_size = output_path.stat().st_size
         split_result: dict[str, object] | None = None
@@ -123,7 +184,9 @@ class ResultAggregator:
         if not input_path.exists():
             raise FileNotFoundError(f'Input file not found: {input_path}')
 
-        file_size = input_path.stat().st_size
+        sanitized_path = self.sanitize_aggregated_file(input_path)
+
+        file_size = sanitized_path.stat().st_size
         if file_size <= MAX_FILE_SIZE_BYTES:
             return [str(input_path)]
 
