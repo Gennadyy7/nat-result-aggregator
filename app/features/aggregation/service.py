@@ -152,7 +152,7 @@ class AggregationService:
         for row in reader:
             if len(row) >= 8:
                 try:
-                    ts_str = row[0].strip()
+                    ts_str = row[0].strip().lstrip('\ufeff')
                     ip = row[1].strip().strip('"')
                     region = row[7].strip().strip('"') if len(row) > 7 else '6'
                     dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
