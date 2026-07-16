@@ -185,7 +185,6 @@ nat_result_aggregator/
 │   │   └── informix_adapter.py
 │   ├── models/main_service/     # NatIntake, NatBatch, NatTask
 │   └── data/
-│       ├── test_files/          # /test-files static mount
 │       └── aggregated/          # вход/выход CSV
 ├── tests/                       # unit/integration (локально; см. .gitignore)
 │   ├── test_*.py
@@ -288,7 +287,6 @@ docker compose -f docker-compose.real.yml down
 
 | Контейнер | Хост | Назначение |
 |-----------|------|------------|
-| `/app/data/test_files` | `./app/data/test_files` | Тестовые файлы (`/test-files`) |
 | `/app/data/aggregated` | `./app/data/aggregated` | Aggregated + SPIN output; **shared с main** для manual upload |
 
 Container name: `spin_backend_real`. Healthcheck: `GET http://localhost:8002/spin/health`.
@@ -713,7 +711,6 @@ poetry run pytest tests/ -q
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/main-db
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/batches
 
-curl http://localhost:8004/test-files/file1.csv
 ls ./app/data/aggregated/
 
 docker logs -f spin_backend_real

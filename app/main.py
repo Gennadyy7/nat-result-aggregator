@@ -1,11 +1,9 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
 import uvicorn
 
 from app.core.config import settings
@@ -78,11 +76,6 @@ app.include_router(spin_router)
 app.include_router(spin_protected_router)
 app.include_router(aggregation_debug_router)
 app.include_router(aggregation_service_router)
-
-
-TEST_FILES_DIR = Path('/app/data/test_files')
-TEST_FILES_DIR.mkdir(parents=True, exist_ok=True)
-app.mount('/test-files', StaticFiles(directory=str(TEST_FILES_DIR)), name='test-files')
 
 
 @app.get('/')
