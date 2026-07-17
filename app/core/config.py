@@ -47,7 +47,15 @@ class Settings(BaseSettings):
     MAIN_DB_USER: str | None = None
     MAIN_DB_PASSWORD: str | None = None
 
-    KEYCLOAK_ENABLED: bool = True
+    KEYCLOAK_ENABLED: bool = Field(
+        default=True,
+        validation_alias='NAT_RESULT_AGGREGATOR_KEYCLOAK_ENABLED',
+    )
+
+    ENABLE_TEST_FILES: bool = Field(
+        default=False,
+        validation_alias='NAT_RESULT_AGGREGATOR_ENABLE_TEST_FILES',
+    )
 
     KEYCLOAK_URL: str = ''
     KEYCLOAK_REALM: str = ''

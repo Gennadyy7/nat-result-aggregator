@@ -80,9 +80,13 @@ app.include_router(aggregation_debug_router)
 app.include_router(aggregation_service_router)
 
 
-TEST_FILES_DIR = Path('/app/data/test_files')
-TEST_FILES_DIR.mkdir(parents=True, exist_ok=True)
-app.mount('/test-files', StaticFiles(directory=str(TEST_FILES_DIR)), name='test-files')
+if settings.ENABLE_TEST_FILES:
+    TEST_FILES_DIR = Path('/app/data/test_files')
+    TEST_FILES_DIR.mkdir(parents=True, exist_ok=True)
+    app.mount(
+        '/test-files', StaticFiles(directory=str(TEST_FILES_DIR)), name='test-files'
+    )
+    logger.info('Test files mounted at /test-files')
 
 
 @app.get('/')
