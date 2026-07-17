@@ -19,6 +19,59 @@ class ResultAggregator:
         self.output_dir = output_dir
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
+    def sanitize_aggregated_file(self, input_path: Path) -> Path:
+        """
+        Пропускает невалидные строки (как _correct_line при агрегации)
+        и перезаписывает файл только валидными строками.
+        """
+        raw = input_path.read_bytes()
+        try:
+            text_content = raw.decode('utf-8')
+        except UnicodeDecodeError:
+            text_content = raw.decode('cp1251')
+
+        total_lines = 0
+        processed_lines = 0
+        temp_path = input_path.with_name(
+            f'{input_path.stem}.sanitizing{input_path.suffix}'
+        )
+
+        with open(temp_path, 'w', encoding='utf-8-sig', newline='') as outfile:
+            writer = csv.writer(
+                outfile,
+                delimiter=';',
+                quoting=csv.QUOTE_MINIMAL,
+            )
+
+            for line in text_content.splitlines():
+                total_lines += 1
+                corrected_row = self._correct_line(line.strip())
+                if corrected_row is not None:
+                    writer.writerow(corrected_row)
+                    processed_lines += 1
+
+        if processed_lines == 0:
+            temp_path.unlink(missing_ok=True)
+            self._raise_if_no_valid_lines(
+                processed_lines, total_lines, source=input_path.name
+            )
+
+        temp_path.replace(input_path)
+        logger.info(
+            f'Sanitized {input_path.name}: {processed_lines}/{total_lines} lines kept'
+        )
+        return input_path
+
+    def _raise_if_no_valid_lines(
+        self,
+        processed_lines: int,
+        total_lines: int,
+        *,
+        source: str,
+    ) -> None:
+        if processed_lines == 0:
+            raise ValueError(f'No valid lines in {source} (0/{total_lines} processed)')
+
     async def aggregate_files(
         self,
         batch_id: str,
@@ -54,6 +107,14 @@ class ResultAggregator:
                     if corrected_row is not None:
                         writer.writerow(corrected_row)
                         processed_lines += 1
+
+        if processed_lines == 0:
+            output_path.unlink(missing_ok=True)
+            self._raise_if_no_valid_lines(
+                processed_lines,
+                total_lines,
+                source=f'batch {batch_id}',
+            )
 
         file_size = output_path.stat().st_size
         split_result: dict[str, object] | None = None
@@ -110,6 +171,59 @@ class ResultAggregator:
         )
 
         return stats
+
+    def prepare_paths_for_matching(
+        self,
+        input_path: Path,
+        batch_id: str,
+    ) -> list[str]:
+        """
+        Готовит пути для SPIN: при размере > 300 MB режет файл на части
+        (та же логика, что после агрегации NAT).
+        """
+        if not input_path.exists():
+            raise FileNotFoundError(f'Input file not found: {input_path}')
+
+        sanitized_path = self.sanitize_aggregated_file(input_path)
+
+        file_size = sanitized_path.stat().st_size
+        if file_size <= MAX_FILE_SIZE_BYTES:
+            return [str(input_path)]
+
+        logger.warning(
+            f'FILE SIZE EXCEEDED: {input_path.name} = {file_size / 1024 / 1024:.2f} MB '
+            f'(limit: {MAX_FILE_SIZE_BYTES / 1024 / 1024:.0f} MB). Splitting into parts...'
+        )
+
+        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        split_result = self._split_large_file(
+            input_path=input_path,
+            batch_id=batch_id,
+            timestamp=timestamp,
+        )
+
+        if not split_result.get('success'):
+            raise ValueError(
+                f'Failed to split large file: {split_result.get("error", "unknown")}'
+            )
+
+        chunks = split_result.get('chunks', [])
+        if not isinstance(chunks, list) or not chunks:
+            raise ValueError('File split produced no chunks')
+
+        chunk_paths = [str(c) for c in chunks if isinstance(c, str)]
+        if not chunk_paths:
+            raise ValueError('File split produced no valid chunk paths')
+
+        logger.info(
+            f'FILE SPLIT COMPLETE: {input_path.name} → {len(chunk_paths)} parts:\n'
+            + '\n'.join(
+                f'   • {Path(c).name} ({Path(c).stat().st_size / 1024 / 1024:.2f} MB)'
+                for c in chunk_paths
+            )
+        )
+        input_path.unlink(missing_ok=True)
+        return chunk_paths
 
     def _split_large_file(
         self,

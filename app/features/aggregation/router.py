@@ -38,6 +38,10 @@ class NotifyBatchRequest(BaseModel):
     batch_id: UUID
 
 
+class MatchSpinRequest(BaseModel):
+    batch_id: UUID
+
+
 @debug_router.get('/debug/main-db')
 async def debug_main_db() -> dict[str, object]:
     """Проверка подключения к PostgreSQL основного сервиса."""
@@ -175,6 +179,118 @@ async def notify_batch(
     )
 
 
+@service_router.post('/match-spin')
+async def match_spin(
+    request: MatchSpinRequest,
+    background_tasks: BackgroundTasks,
+    force: bool = False,
+) -> Response:
+    """
+    Запускает SPIN-сопоставление по уже готовому aggregated-файлу.
+
+    Контракт (main service):
+    - создан фиктивный NatBatch + AggregationTask;
+    - файл лежит в /app/data/aggregated;
+    - в AggregationTask.output_files заранее записан
+      [{index, aggregated_path, spin_matched_path: null}, ...].
+
+    Агрегация NAT не выполняется. Poll: GET /aggregation/status/{batch_id}.
+    """
+    batch_id = request.batch_id
+    logger.info(f'Received match-spin request for batch {batch_id} (force={force})')
+
+    async with main_db_manager.get_session() as db:
+        result = await db.execute(
+            select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
+        )
+        task = result.scalar_one_or_none()
+
+        if not task:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=(
+                    f'No AggregationTask for batch {batch_id}. '
+                    'Main service must create the task with prefilled output_files.'
+                ),
+            )
+
+        source_paths = AggregationService.extract_aggregated_paths(task.output_files)
+        if not source_paths:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    'AggregationTask.output_files must contain aggregated_path '
+                    'before match-spin'
+                ),
+            )
+
+        if task.status in ('matching_spin', 'downloading', 'aggregating') and not force:
+            return Response(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=json.dumps(
+                    {
+                        'batch_id': str(batch_id),
+                        'status': 'already_processing',
+                        'current_status': task.status,
+                        'status_url': f'/aggregation/status/{batch_id}',
+                        'message': 'Use ?force=true to re-run SPIN matching',
+                    }
+                ),
+                media_type='application/json',
+            )
+
+        if task.status == 'completed' and not force:
+            return Response(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=json.dumps(
+                    {
+                        'batch_id': str(batch_id),
+                        'status': 'already_processing',
+                        'current_status': task.status,
+                        'status_url': f'/aggregation/status/{batch_id}',
+                        'message': 'Use ?force=true to re-run SPIN matching',
+                    }
+                ),
+                media_type='application/json',
+            )
+
+        if force and task.status in ('completed', 'failed', 'matching_spin'):
+            logger.info(
+                f'Force match-spin: resetting task status for batch {batch_id} '
+                f'(was {task.status})'
+            )
+            task.status = 'pending'
+            task.error_message = None
+            task.completed_at = None
+            task.matched_count = 0
+            task.total_to_match = None
+            # Сохраняем только aggregated_path как вход для повторного прогона
+            task.output_files = [
+                {
+                    'index': i,
+                    'aggregated_path': path,
+                    'spin_matched_path': None,
+                }
+                for i, path in enumerate(source_paths, start=1)
+            ]
+            await db.commit()
+
+    background_tasks.add_task(_run_spin_match_background, batch_id, OUTPUT_DIR)
+
+    return Response(
+        status_code=status.HTTP_202_ACCEPTED,
+        content=json.dumps(
+            {
+                'batch_id': str(batch_id),
+                'status': 'accepted_for_spin_matching',
+                'status_url': f'/aggregation/status/{batch_id}',
+                'message': 'SPIN matching started. Poll status endpoint for updates.',
+            }
+        ),
+        media_type='application/json',
+    )
+
+
 async def _run_aggregation_background(batch_id: UUID, output_dir: Path) -> None:
     """Фоновая задача агрегации — БЕЗ долгой сессии"""
     logger.info(f'Background aggregation started for batch {batch_id}')
@@ -203,47 +319,62 @@ async def _run_aggregation_background(batch_id: UUID, output_dir: Path) -> None:
             return
 
         logger.info(f'Processing {len(agg_paths)} aggregated file(s) for SPIN matching')
-
-        output_files: list[dict[str, object]] = []
-        total_matched = 0
-
-        for index, file_path in enumerate(agg_paths, start=1):
-            logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
-
-            spin_result = await service.match_with_spin3(
-                input_file=file_path,
-                batch_id=batch_id,
-            )
-
-            output_file_raw = spin_result.get('output_file')
-            if not isinstance(output_file_raw, str) or not output_file_raw:
-                raise ValueError(
-                    f'SPIN matching produced no output file for {Path(file_path).name}'
-                )
-
-            matched_raw = spin_result.get('matched', 0)
-            if isinstance(matched_raw, int):
-                total_matched += matched_raw
-
-            output_files.append(
-                {
-                    'index': index,
-                    'aggregated_path': file_path,
-                    'spin_matched_path': output_file_raw,
-                }
-            )
-            logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
-
-        await service.finalize_task(
-            batch_id=batch_id,
-            output_files=output_files,
-            total_lines=total_lines,
-            matched_count=total_matched,
-        )
+        await service.run_spin_matching_on_paths(batch_id, agg_paths, total_lines)
         logger.info(f'Background aggregation completed for batch {batch_id}')
 
     except Exception as e:
         logger.exception(f'Background aggregation failed for batch {batch_id}: {e}')
+        await service.fail_task(batch_id, str(e))
+
+
+async def _run_spin_match_background(batch_id: UUID, output_dir: Path) -> None:
+    """Фон: SPIN по уже готовому файлу (без download/aggregate)."""
+    logger.info(f'Background spin-match started for batch {batch_id}')
+
+    service = AggregationService(None, output_dir)
+    service.batch_id = batch_id
+
+    try:
+        task = await service.get_task(batch_id)
+        if not task:
+            raise ValueError(f'AggregationTask not found for batch {batch_id}')
+
+        source_paths = AggregationService.extract_aggregated_paths(task.output_files)
+        if not source_paths:
+            raise ValueError(
+                'AggregationTask.output_files has no aggregated_path for spin-match'
+            )
+
+        agg_paths = await service.prepare_spin_input_paths(batch_id, source_paths)
+        total_lines = sum(AggregationService.count_csv_lines(p) for p in agg_paths)
+
+        # Если был split — сразу фиксируем part-пути (исходник уже удалён)
+        async with main_db_manager.get_session() as db:
+            result = await db.execute(
+                select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
+            )
+            task_row = result.scalar_one_or_none()
+            if task_row:
+                task_row.output_files = [
+                    {
+                        'index': i,
+                        'aggregated_path': path,
+                        'spin_matched_path': None,
+                    }
+                    for i, path in enumerate(agg_paths, start=1)
+                ]
+                task_row.total_lines = total_lines
+                await db.commit()
+
+        logger.info(
+            f'Processing {len(agg_paths)} file(s) for SPIN matching '
+            f'(total_lines={total_lines})'
+        )
+        await service.run_spin_matching_on_paths(batch_id, agg_paths, total_lines)
+        logger.info(f'Background spin-match completed for batch {batch_id}')
+
+    except Exception as e:
+        logger.exception(f'Background spin-match failed for batch {batch_id}: {e}')
         await service.fail_task(batch_id, str(e))
 
 

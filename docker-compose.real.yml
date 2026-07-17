@@ -9,7 +9,6 @@ services:
     env_file:
       - ./.env.real
     volumes:
-      - ./app/data/test_files:/app/data/test_files
       - ./app/data/aggregated:/app/data/aggregated
     networks:
       - app_network
