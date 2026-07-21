@@ -17,6 +17,7 @@ from app.models.main_service.models import NatBatch, NatTask
 
 from .aggregator import ResultAggregator
 from .client import NATClient
+from .errors import to_user_error_message
 from .models import AggregationTask
 
 logger = get_logger(__name__)
@@ -415,8 +416,9 @@ class AggregationService:
                 )
                 await db.commit()
 
-    async def fail_task(self, batch_id: UUID, error: str) -> None:
-        """Помечает задачу как failed."""
+    async def fail_task(self, batch_id: UUID, error: BaseException | str) -> None:
+        """Помечает задачу как failed с пользовательским сообщением."""
+        user_error_message = to_user_error_message(error)
         if self.db is not None:
             await self.db.execute(
                 update(AggregationTask)
@@ -424,7 +426,7 @@ class AggregationService:
                 .values(
                     status='failed',
                     completed_at=datetime.now(UTC),
-                    error_message=error,
+                    error_message=user_error_message,
                 )
             )
         else:
@@ -435,7 +437,7 @@ class AggregationService:
                     .values(
                         status='failed',
                         completed_at=datetime.now(UTC),
-                        error_message=error,
+                        error_message=user_error_message,
                     )
                 )
                 await db.commit()

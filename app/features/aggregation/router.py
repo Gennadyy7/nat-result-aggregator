@@ -324,7 +324,7 @@ async def _run_aggregation_background(batch_id: UUID, output_dir: Path) -> None:
 
     except Exception as e:
         logger.exception(f'Background aggregation failed for batch {batch_id}: {e}')
-        await service.fail_task(batch_id, str(e))
+        await service.fail_task(batch_id, e)
 
 
 async def _run_spin_match_background(batch_id: UUID, output_dir: Path) -> None:
@@ -375,7 +375,7 @@ async def _run_spin_match_background(batch_id: UUID, output_dir: Path) -> None:
 
     except Exception as e:
         logger.exception(f'Background spin-match failed for batch {batch_id}: {e}')
-        await service.fail_task(batch_id, str(e))
+        await service.fail_task(batch_id, e)
 
 
 @service_router.get('/status/{batch_id}')
