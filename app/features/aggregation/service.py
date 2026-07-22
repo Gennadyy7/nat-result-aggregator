@@ -186,7 +186,8 @@ class AggregationService:
                         (ip, ts) for ip, ts, _ in rows_with_region[i : i + batch_size]
                     ]
 
-                    batch_results = adapter.find_sessions_by_ip_timestamp_batch(
+                    batch_results = await asyncio.to_thread(
+                        adapter.find_sessions_by_ip_timestamp_batch,
                         ip_timestamp_pairs=batch_pairs,
                     )
 

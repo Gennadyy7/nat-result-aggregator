@@ -9,6 +9,7 @@ services:
     env_file:
       - ./.env.real
     volumes:
+      - ./app/data/test_files:/app/data/test_files
       - ./app/data/aggregated:/app/data/aggregated
     networks:
       - app_network
@@ -20,6 +21,22 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
+    restart: unless-stopped
+
+  spin_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: spin_worker_real
+    command: ["python", "-m", "app.worker.main"]
+    env_file:
+      - ./.env.real
+    volumes:
+      - ./app/data/aggregated:/app/data/aggregated
+    networks:
+      - app_network
+      - nat_shared_network
+      - keycloak_network
     restart: unless-stopped
 
 networks:
