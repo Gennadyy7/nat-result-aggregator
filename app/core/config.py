@@ -67,6 +67,37 @@ class Settings(BaseSettings):
 
     BATCH_NOTIFY_CLIENT_ID: str = 'nat_batch_notify_worker_client'
 
+    WORKER_POLL_INTERVAL_SECONDS: float = Field(
+        default=2.0,
+        gt=0,
+        validation_alias='NAT_RESULT_AGGREGATOR_WORKER_POLL_INTERVAL_SECONDS',
+    )
+    WORKER_HEARTBEAT_INTERVAL_SECONDS: float = Field(
+        default=30.0,
+        gt=0,
+        validation_alias='NAT_RESULT_AGGREGATOR_WORKER_HEARTBEAT_INTERVAL_SECONDS',
+    )
+    WORKER_LEASE_SECONDS: float = Field(
+        default=120.0,
+        gt=0,
+        validation_alias='NAT_RESULT_AGGREGATOR_WORKER_LEASE_SECONDS',
+    )
+    WORKER_MAX_ATTEMPTS: int = Field(
+        default=3,
+        ge=1,
+        validation_alias='NAT_RESULT_AGGREGATOR_WORKER_MAX_ATTEMPTS',
+    )
+    WORKER_BACKOFF_BASE_SECONDS: float = Field(
+        default=60.0,
+        gt=0,
+        validation_alias='NAT_RESULT_AGGREGATOR_WORKER_BACKOFF_BASE_SECONDS',
+    )
+    WORKER_MAX_BACKOFF_SECONDS: float = Field(
+        default=900.0,
+        gt=0,
+        validation_alias='NAT_RESULT_AGGREGATOR_WORKER_MAX_BACKOFF_SECONDS',
+    )
+
     @model_validator(mode='after')
     def validate_keycloak_config(self) -> Self:
         if not self.KEYCLOAK_ENABLED:
@@ -137,6 +168,15 @@ class Settings(BaseSettings):
             raise ValueError(
                 f'Main DB configuration incomplete. DB_URL is not set. '
                 f'Required environment variables: {", ".join(missing)}'
+            )
+        return self
+
+    @model_validator(mode='after')
+    def validate_worker_config(self) -> Self:
+        if self.WORKER_HEARTBEAT_INTERVAL_SECONDS >= self.WORKER_LEASE_SECONDS:
+            raise ValueError(
+                'WORKER_HEARTBEAT_INTERVAL_SECONDS must be less than '
+                'WORKER_LEASE_SECONDS'
             )
         return self
 

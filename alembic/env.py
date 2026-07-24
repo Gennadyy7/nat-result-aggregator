@@ -1,20 +1,13 @@
 import asyncio
 from logging.config import fileConfig
-from pathlib import Path
-import sys
 
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
 
 from alembic import context
-
-sys.path.append(str(Path(__file__).resolve().parents[0]))
-
-from app.features.items import Item  # noqa: F401
-
 from app.core.config import settings
-from app.core.database import Base
+from app.features.aggregation.models import AggregationQueueBase
 
 config = context.config
 
@@ -23,7 +16,8 @@ if config.config_file_name is not None:
 
 config.set_main_option('sqlalchemy.url', settings.DB_URL)
 
-target_metadata = Base.metadata
+target_metadata = AggregationQueueBase.metadata
+VERSION_TABLE = 'nat_result_aggregator_alembic_version'
 
 
 def run_migrations_offline() -> None:
@@ -33,6 +27,7 @@ def run_migrations_offline() -> None:
         target_metadata=target_metadata,
         literal_binds=True,
         dialect_opts={'paramstyle': 'named'},
+        version_table=VERSION_TABLE,
     )
 
     with context.begin_transaction():
@@ -44,6 +39,7 @@ def do_run_migrations(connection: Connection) -> None:
         connection=connection,
         target_metadata=target_metadata,
         compare_type=True,
+        version_table=VERSION_TABLE,
     )
 
     with context.begin_transaction():
