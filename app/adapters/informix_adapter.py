@@ -7,6 +7,7 @@ import jaydebeapi  # type: ignore[import-untyped]
 
 from app.core.database import informix_manager
 from app.core.logging import get_logger
+from app.models.main_service.constants import NatRegionCode
 
 logger = get_logger(__name__)
 
@@ -545,6 +546,8 @@ class InformixSPINAdapter:
     def find_sessions_by_ip_timestamp_batch(
         self,
         ip_timestamp_pairs: list[tuple[str, int]],  # [(ip_str, unix_timestamp), ...]
+        *,
+        region_by_key: dict[tuple[str, int], str] | None = None,
     ) -> dict[tuple[str, int], SpinSessionResult | None]:
         """
         Пакетный поиск сессий по IP+timestamp.
@@ -554,6 +557,7 @@ class InformixSPINAdapter:
         - первую сессию Stop с timestamp >= заданного
 
         Список таблиц для каждой записи определяется по дате записи (логика sqlSPIN3).
+        Для region=8 (WiFi) — только месячные wifi_{year}:sb_m{MM}.
         Поиск идёт волнами по таблицам: сначала первая таблица для всех записей,
         затем вторая для оставшихся без результата и т.д.
 
@@ -561,11 +565,14 @@ class InformixSPINAdapter:
         """
         today = self._get_effective_now()
         pending: dict[tuple[str, int], list[str]] = {}
+        regions = region_by_key or {}
 
         for ip_str, unix_ts in ip_timestamp_pairs:
             record_date = datetime.fromtimestamp(unix_ts)
             pending[(ip_str, unix_ts)] = self._get_lookup_tables_for_record(
-                record_date, today=today
+                record_date,
+                today=today,
+                region=regions.get((ip_str, unix_ts)),
             )
 
         results: dict[tuple[str, int], SpinSessionResult | None] = {}
@@ -607,9 +614,12 @@ class InformixSPINAdapter:
         self,
         record_date: datetime,
         today: datetime | None = None,
+        region: str | None = None,
     ) -> list[str]:
         """
         Определяет таблицы SPIN3 для одной NAT-записи (порт sqlSPIN3 из Java).
+
+        WiFi (region=8): всегда только месячная wifi_{year}:sb_m{month}.
 
         Ветка 1: _day >= 4 и месяц записи == текущий месяц
             → дневные o_spin_3:sb_d{_day} .. sb_d{_day-3}
@@ -631,6 +641,16 @@ class InformixSPINAdapter:
         record_day = record_date.day
         record_month = record_date.month
         record_year = record_date.year
+
+        if region == NatRegionCode.WIFI:
+            wifi_tables = [f'wifi_{record_year}:sb_m{record_month:02d}']
+            logger.debug(
+                'Lookup tables for WiFi record_date={} today={}: {}',
+                record_date.date(),
+                today.date(),
+                wifi_tables,
+            )
+            return wifi_tables
 
         today_day = today.day
         monthreal = today.month

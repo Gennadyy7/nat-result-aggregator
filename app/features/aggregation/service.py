@@ -185,10 +185,15 @@ class AggregationService:
                     batch_pairs = [
                         (ip, ts) for ip, ts, _ in rows_with_region[i : i + batch_size]
                     ]
+                    batch_regions = {
+                        (ip, ts): region
+                        for ip, ts, region in rows_with_region[i : i + batch_size]
+                    }
 
                     batch_results = await asyncio.to_thread(
                         adapter.find_sessions_by_ip_timestamp_batch,
                         ip_timestamp_pairs=batch_pairs,
+                        region_by_key=batch_regions,
                     )
 
                     for key, session in batch_results.items():
