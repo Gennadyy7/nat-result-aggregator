@@ -15,7 +15,6 @@ data/
 db/
 scripts/
 tests/*
-!tests/test_aggregation_queue.py
 *.egg-info/
 .installed.cfg
 *.egg
