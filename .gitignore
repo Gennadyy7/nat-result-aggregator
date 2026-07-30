@@ -117,3 +117,5 @@ ehthumbs.db
 Thumbs.db
 
 docker-compose.spin.yml
+Dockerfile.app
+Dockerfile.validation

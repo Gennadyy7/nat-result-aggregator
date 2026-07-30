@@ -1,0 +1,6 @@
+projectKey=gichan_ar_nat-result-aggregator_b0dad352-d373-43a4-85a7-f3b4dffa31d5
+serverUrl=https://sonarqube.datacenter.by
+serverVersion=26.1.0.118079
+dashboardUrl=https://sonarqube.datacenter.by/dashboard?id=gichan_ar_nat-result-aggregator_b0dad352-d373-43a4-85a7-f3b4dffa31d5
+ceTaskId=89dd215a-97b3-416c-b5ff-d27bbc5aa517
+ceTaskUrl=https://sonarqube.datacenter.by/api/ce/task?id=89dd215a-97b3-416c-b5ff-d27bbc5aa517
