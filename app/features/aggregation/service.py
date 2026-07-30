@@ -124,45 +124,9 @@ class AggregationService:
     ) -> dict[str, object]:
         """Сопоставляет агрегированный NAT-файл с сессиями из SPIN3."""
         logger.info(f'Starting SPIN3 matching for batch {batch_id}')
-
         await self.update_task_status(batch_id, 'matching_spin')
 
-        adapter = InformixSPINAdapter()
-
-        rows_with_region: list[tuple[str, int, str]] = []
-
-        raw = Path(input_file).read_bytes()
-        text: str | None = None
-        used_encoding: str | None = None
-        for encoding in ('utf-8-sig', 'cp1251'):
-            try:
-                text = raw.decode(encoding)
-                used_encoding = encoding
-                break
-            except UnicodeDecodeError:
-                continue
-
-        if text is None:
-            raise ValueError(f'Unable to decode {input_file} as utf-8-sig or cp1251')
-
-        logger.info(
-            f'Reading aggregated file {Path(input_file).name} with encoding={used_encoding}'
-        )
-
-        reader = csv.reader(StringIO(text), delimiter=';')
-        for row in reader:
-            if len(row) >= 8:
-                try:
-                    ts_str = row[0].strip().lstrip('\ufeff')
-                    ip = row[1].strip().strip('"')
-                    region = row[7].strip().strip('"') if len(row) > 7 else '6'
-                    dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
-                    unix_ts = int(dt.timestamp())
-                    rows_with_region.append((ip, unix_ts, region))
-                except Exception as e:
-                    logger.warning(f'Skipping malformed row: {row} ({e})')
-                    continue
-
+        rows_with_region = self._parse_aggregated_rows(input_file)
         if not rows_with_region:
             logger.warning(f'No valid rows found in {input_file}')
             return {'matched': 0, 'total': 0}
@@ -171,51 +135,7 @@ class AggregationService:
         await self.update_match_progress(batch_id, total=total, matched=0)
         logger.info(f'Matching {total} records against SPIN3')
 
-        ip_ts_region_map: dict[tuple[str, int], str] = {
-            (ip, ts): region for ip, ts, region in rows_with_region
-        }
-
-        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]] = {}
-        batch_size = 100
-
-        for attempt in range(MAX_SPIN_TRANSFER_RETRIES):
-            try:
-                adapter = InformixSPINAdapter()
-                for i in range(0, len(rows_with_region), batch_size):
-                    batch_pairs = [
-                        (ip, ts) for ip, ts, _ in rows_with_region[i : i + batch_size]
-                    ]
-                    batch_regions = {
-                        (ip, ts): region
-                        for ip, ts, region in rows_with_region[i : i + batch_size]
-                    }
-
-                    batch_results = await asyncio.to_thread(
-                        adapter.find_sessions_by_ip_timestamp_batch,
-                        ip_timestamp_pairs=batch_pairs,
-                        region_by_key=batch_regions,
-                    )
-
-                    for key, session in batch_results.items():
-                        region = ip_ts_region_map.get(key, '6')
-                        results[key] = (session, region)
-
-                break
-
-            except Exception as e:
-                logger.warning(
-                    f'SPIN3 matching attempt {attempt + 1}/{MAX_SPIN_TRANSFER_RETRIES} failed: {e}'
-                )
-                if attempt < MAX_SPIN_TRANSFER_RETRIES - 1:
-                    logger.info(
-                        f'Retrying in {SPIN_TRANSFER_RETRY_DELAY_SEC} seconds...'
-                    )
-                    await asyncio.sleep(SPIN_TRANSFER_RETRY_DELAY_SEC)
-                else:
-                    error_msg = f'Failed to match with SPIN3 after {MAX_SPIN_TRANSFER_RETRIES} attempts: {e}'
-                    logger.error(error_msg)
-                    raise Exception(error_msg)
-
+        results = await self._match_rows_with_retries(rows_with_region)
         output_file = input_file.replace('.csv', '_spin_matched.csv')
         written_count = await asyncio.to_thread(
             self._write_spin_matched_csv, output_file, results
@@ -236,6 +156,104 @@ class AggregationService:
             'written_count': written_count,
             'skipped_count': skipped_count,
         }
+
+    @staticmethod
+    def _parse_aggregated_rows(input_file: str) -> list[tuple[str, int, str]]:
+        raw = Path(input_file).read_bytes()
+        text: str | None = None
+        used_encoding: str | None = None
+        for encoding in ('utf-8-sig', 'cp1251'):
+            try:
+                text = raw.decode(encoding)
+                used_encoding = encoding
+                break
+            except UnicodeDecodeError:
+                continue
+
+        if text is None:
+            raise ValueError(f'Unable to decode {input_file} as utf-8-sig or cp1251')
+
+        logger.info(
+            f'Reading aggregated file {Path(input_file).name} with encoding={used_encoding}'
+        )
+
+        rows_with_region: list[tuple[str, int, str]] = []
+        reader = csv.reader(StringIO(text), delimiter=';')
+        for row in reader:
+            parsed = AggregationService._parse_aggregated_row(row)
+            if parsed is not None:
+                rows_with_region.append(parsed)
+        return rows_with_region
+
+    @staticmethod
+    def _parse_aggregated_row(row: list[str]) -> tuple[str, int, str] | None:
+        if len(row) < 8:
+            return None
+        try:
+            ts_str = row[0].strip().lstrip('\ufeff')
+            ip = row[1].strip().strip('"')
+            region = row[7].strip().strip('"') if len(row) > 7 else '6'
+            dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
+            return ip, int(dt.timestamp()), region
+        except Exception as e:
+            logger.warning(f'Skipping malformed row: {row} ({e})')
+            return None
+
+    async def _match_rows_with_retries(
+        self,
+        rows_with_region: list[tuple[str, int, str]],
+    ) -> dict[tuple[str, int], tuple[SpinSessionResult | None, str]]:
+        ip_ts_region_map: dict[tuple[str, int], str] = {
+            (ip, ts): region for ip, ts, region in rows_with_region
+        }
+        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]] = {}
+        batch_size = 100
+
+        for attempt in range(MAX_SPIN_TRANSFER_RETRIES):
+            try:
+                await self._match_rows_once(
+                    rows_with_region, ip_ts_region_map, results, batch_size
+                )
+                return results
+            except Exception as e:
+                logger.warning(
+                    f'SPIN3 matching attempt {attempt + 1}/{MAX_SPIN_TRANSFER_RETRIES} failed: {e}'
+                )
+                if attempt < MAX_SPIN_TRANSFER_RETRIES - 1:
+                    logger.info(
+                        f'Retrying in {SPIN_TRANSFER_RETRY_DELAY_SEC} seconds...'
+                    )
+                    await asyncio.sleep(SPIN_TRANSFER_RETRY_DELAY_SEC)
+                    continue
+                error_msg = (
+                    f'Failed to match with SPIN3 after {MAX_SPIN_TRANSFER_RETRIES} '
+                    f'attempts: {e}'
+                )
+                logger.error(error_msg)
+                raise Exception(error_msg)
+
+        return results
+
+    async def _match_rows_once(
+        self,
+        rows_with_region: list[tuple[str, int, str]],
+        ip_ts_region_map: dict[tuple[str, int], str],
+        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+        batch_size: int,
+    ) -> None:
+        adapter = InformixSPINAdapter()
+        for i in range(0, len(rows_with_region), batch_size):
+            chunk = rows_with_region[i : i + batch_size]
+            batch_pairs = [(ip, ts) for ip, ts, _ in chunk]
+            batch_regions = {(ip, ts): region for ip, ts, region in chunk}
+            batch_results = await asyncio.to_thread(
+                adapter.find_sessions_by_ip_timestamp_batch,
+                ip_timestamp_pairs=batch_pairs,
+                region_by_key=batch_regions,
+            )
+            for key, session in batch_results.items():
+                region = ip_ts_region_map.get(key, '6')
+                results[key] = (session, region)
 
     @staticmethod
     def _write_spin_matched_csv(

@@ -44,6 +44,32 @@ ERROR_PATTERNS: tuple[tuple[str, str], ...] = (
     ('timed out', TIMEOUT_MESSAGE),
 )
 
+EXCEPTION_TYPE_MESSAGES: dict[type[BaseException], str] = {
+    PermissionError: PERMISSION_DENIED_MESSAGE,
+    FileNotFoundError: FILE_NOT_FOUND_MESSAGE,
+    TimeoutError: TIMEOUT_MESSAGE,
+}
+
+OSERROR_ERRNO_MESSAGES: dict[int, str] = {
+    13: PERMISSION_DENIED_MESSAGE,
+    2: FILE_NOT_FOUND_MESSAGE,
+    28: DISK_FULL_MESSAGE,
+}
+
+
+def _message_from_os_error(error: OSError) -> str | None:
+    if error.errno is None:
+        return None
+    return OSERROR_ERRNO_MESSAGES.get(error.errno)
+
+
+def _message_from_patterns(message: str) -> str | None:
+    lowered_message = message.lower()
+    for pattern, localized_message in ERROR_PATTERNS:
+        if pattern in lowered_message:
+            return localized_message
+    return None
+
 
 def to_user_error_message(error: BaseException | str) -> str:
     """Преобразует техническую ошибку в короткое русское сообщение."""
@@ -51,33 +77,20 @@ def to_user_error_message(error: BaseException | str) -> str:
         message = str(error).strip()
         return message or GENERIC_ERROR_MESSAGE
 
-    if isinstance(error, PermissionError):
-        return PERMISSION_DENIED_MESSAGE
-
-    if isinstance(error, FileNotFoundError):
-        return FILE_NOT_FOUND_MESSAGE
-
-    if isinstance(error, TimeoutError):
-        return TIMEOUT_MESSAGE
-
-    if isinstance(error, OSError):
-        if error.errno == 13:
-            return PERMISSION_DENIED_MESSAGE
-        if error.errno == 2:
-            return FILE_NOT_FOUND_MESSAGE
-        if error.errno == 28:
-            return DISK_FULL_MESSAGE
+    if isinstance(error, BaseException):
+        for exc_type, message in EXCEPTION_TYPE_MESSAGES.items():
+            if isinstance(error, exc_type):
+                return message
+        if isinstance(error, OSError):
+            os_message = _message_from_os_error(error)
+            if os_message is not None:
+                return os_message
 
     message = str(error).strip()
     if not message:
         return GENERIC_ERROR_MESSAGE
 
-    lowered_message = message.lower()
-    for pattern, localized_message in ERROR_PATTERNS:
-        if pattern in lowered_message:
-            return localized_message
-
-    return GENERIC_ERROR_MESSAGE
+    return _message_from_patterns(message) or GENERIC_ERROR_MESSAGE
 
 
 def get_error_catalog() -> Mapping[str, str]:

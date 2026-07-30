@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import logging
 from typing import Literal
@@ -323,47 +324,111 @@ async def get_aggregation_status(batch_id: UUID) -> dict[str, object]:
                 status_code=404, detail=f'No task found for batch {batch_id}'
             )
 
-        if queue_entry:
-            current_status = (
-                result.status
-                if result and queue_entry.status == 'processing'
-                else queue_entry.status
-            )
-            response_id = queue_entry.id
-            created_at = queue_entry.created_at
-        else:
-            if result is None:
-                raise RuntimeError('Unreachable empty aggregation status')
-            current_status = result.status
-            response_id = result.id
-            created_at = result.created_at
-
-        response_data: dict[str, object] = {
-            'id': str(response_id),
-            'batch_id': batch_id,
-            'status': current_status,
-            'queue_status': queue_entry.status if queue_entry else None,
-            'processing_type': queue_entry.processing_type if queue_entry else None,
-            'attempt_count': queue_entry.attempt_count if queue_entry else 0,
-            'next_attempt_at': queue_entry.next_attempt_at.isoformat()
-            if queue_entry and queue_entry.next_attempt_at
-            else None,
-            'created_at': created_at.isoformat(),
-            'completed_at': queue_entry.completed_at.isoformat()
-            if queue_entry and queue_entry.completed_at
-            else result.completed_at.isoformat()
-            if result and result.completed_at
-            else None,
-            'output_files': result.output_files if result else [],
-        }
-
-        if result and result.matched_count is not None:
-            response_data['matched_count'] = result.matched_count
-        if result and result.total_to_match is not None:
-            response_data['total_to_match'] = result.total_to_match
-        if result and result.error_message:
-            response_data['error'] = result.error_message
-        elif queue_entry and queue_entry.error_message:
-            response_data['error'] = queue_entry.error_message
-
+        response_data = _build_aggregation_status_response(
+            batch_id=batch_id,
+            result=result,
+            queue_entry=queue_entry,
+        )
         return response_data
+
+
+def _resolve_status_identity(
+    result: AggregationTask | None,
+    queue_entry: AggregationQueueEntry | None,
+) -> tuple[str, UUID, datetime]:
+    if queue_entry:
+        current_status = (
+            result.status
+            if result and queue_entry.status == 'processing'
+            else queue_entry.status
+        )
+        return current_status, queue_entry.id, queue_entry.created_at
+
+    if result is None:
+        raise RuntimeError('Unreachable empty aggregation status')
+    return result.status, result.id, result.created_at
+
+
+def _iso_or_none(value: object | None) -> str | None:
+    if value is None:
+        return None
+    isoformat = getattr(value, 'isoformat', None)
+    if callable(isoformat):
+        return str(isoformat())
+    return None
+
+
+def _resolve_completed_at(
+    result: AggregationTask | None,
+    queue_entry: AggregationQueueEntry | None,
+) -> str | None:
+    if queue_entry and queue_entry.completed_at:
+        return queue_entry.completed_at.isoformat()
+    if result and result.completed_at:
+        return result.completed_at.isoformat()
+    return None
+
+
+def _queue_fields(queue_entry: AggregationQueueEntry | None) -> dict[str, object]:
+    if queue_entry is None:
+        return {
+            'queue_status': None,
+            'processing_type': None,
+            'attempt_count': 0,
+            'next_attempt_at': None,
+        }
+    return {
+        'queue_status': queue_entry.status,
+        'processing_type': queue_entry.processing_type,
+        'attempt_count': queue_entry.attempt_count,
+        'next_attempt_at': _iso_or_none(queue_entry.next_attempt_at),
+    }
+
+
+def _attach_task_metrics(
+    response_data: dict[str, object],
+    result: AggregationTask | None,
+) -> None:
+    if result is None:
+        return
+    if result.matched_count is not None:
+        response_data['matched_count'] = result.matched_count
+    if result.total_to_match is not None:
+        response_data['total_to_match'] = result.total_to_match
+
+
+def _attach_error(
+    response_data: dict[str, object],
+    result: AggregationTask | None,
+    queue_entry: AggregationQueueEntry | None,
+) -> None:
+    if result and result.error_message:
+        response_data['error'] = result.error_message
+        return
+    if queue_entry and queue_entry.error_message:
+        response_data['error'] = queue_entry.error_message
+
+
+def _build_aggregation_status_response(
+    *,
+    batch_id: UUID,
+    result: AggregationTask | None,
+    queue_entry: AggregationQueueEntry | None,
+) -> dict[str, object]:
+    current_status, response_id, created_at = _resolve_status_identity(
+        result, queue_entry
+    )
+
+    response_data: dict[str, object] = {
+        'id': str(response_id),
+        'batch_id': batch_id,
+        'status': current_status,
+        **_queue_fields(queue_entry),
+        'created_at': created_at.isoformat(),
+        'completed_at': _resolve_completed_at(result, queue_entry),
+        'output_files': result.output_files if result else [],
+    }
+
+    _attach_task_metrics(response_data, result)
+    _attach_error(response_data, result, queue_entry)
+    return response_data

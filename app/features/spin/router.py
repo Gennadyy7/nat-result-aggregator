@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import Protocol
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
@@ -15,6 +16,14 @@ protected_router = APIRouter(
     tags=['spin'],
     dependencies=[Depends(get_user)],
 )
+
+
+class _Cursor(Protocol):
+    def execute(self, operation: str) -> object: ...
+
+    def fetchall(self) -> list[tuple[object, ...]]: ...
+
+    def close(self) -> None: ...
 
 
 @router.get('/health')
@@ -113,98 +122,96 @@ def debug_sample_logins() -> dict[str, object]:
     try:
         conn = informix_manager.get_connection()
         cursor = conn.cursor()
-
         try:
-            sample_logins: list[dict[str, object]] = []
-            databases_checked: list[str] = []
-
-            cursor.execute(
-                "SELECT name FROM sysmaster:sysdatabases WHERE name LIKE 'spin_3_%' ORDER BY name"
-            )
-            spin_dbs = [
-                InformixSPINAdapter.safe_str(row[0]).strip()
-                for row in cursor.fetchall()
-            ]
-            databases_checked.extend(spin_dbs)
-
-            for db_name in spin_dbs:
-                try:
-                    cursor.execute(f"""
-                        SELECT tabname FROM {db_name}:systables 
-                        WHERE tabtype='T' AND tabname LIKE 'sb_m%'
-                        ORDER BY tabname
-                    """)
-                    month_tables = [
-                        InformixSPINAdapter.safe_str(row[0]).strip()
-                        for row in cursor.fetchall()
-                    ]
-
-                    for table_name in month_tables:
-                        full_table = f'{db_name}:{table_name}'
-
-                        try:
-                            cursor.execute(f"""
-                                SELECT FIRST 100 DISTINCT login, user_name 
-                                FROM {full_table} 
-                                WHERE status_type='Start'
-                                  AND login IS NOT NULL
-                                  AND login > 0
-                            """)
-                            rows = cursor.fetchall()
-
-                            if rows:
-                                for row in rows:
-                                    sample_logins.append(
-                                        {
-                                            'database': db_name,
-                                            'table': table_name,
-                                            'login': InformixSPINAdapter.safe_str(
-                                                row[0]
-                                            ).strip(),
-                                            'user_name': InformixSPINAdapter.safe_str(
-                                                row[1]
-                                            ).strip(),
-                                        }
-                                    )
-                                break
-                        except Exception:
-                            try:
-                                cursor.execute(f"""
-                                    SELECT FIRST 10 login, user_name 
-                                    FROM {full_table} 
-                                    WHERE status_type='Start'
-                                      AND login IS NOT NULL
-                                      AND login > 0
-                                """)
-                                rows = cursor.fetchall()
-                                for row in rows:
-                                    sample_logins.append(
-                                        {
-                                            'database': db_name,
-                                            'table': table_name,
-                                            'login': InformixSPINAdapter.safe_str(
-                                                row[0]
-                                            ).strip(),
-                                            'user_name': InformixSPINAdapter.safe_str(
-                                                row[1]
-                                            ).strip(),
-                                        }
-                                    )
-                                break
-                            except Exception:
-                                continue
-
-                except Exception as e:
-                    sample_logins.append({'database': db_name, 'error': str(e)[:200]})
-
-            return {
-                'sample_logins': sample_logins,
-                'databases_checked': databases_checked,
-            }
+            return _collect_sample_logins(cursor)
         finally:
             cursor.close()
     except Exception as e:
         return {'error': str(e)}
+
+
+def _collect_sample_logins(cursor: _Cursor) -> dict[str, object]:
+    sample_logins: list[dict[str, object]] = []
+    cursor.execute(
+        "SELECT name FROM sysmaster:sysdatabases WHERE name LIKE 'spin_3_%' ORDER BY name"
+    )
+    spin_dbs = [
+        InformixSPINAdapter.safe_str(row[0]).strip() for row in cursor.fetchall()
+    ]
+
+    for db_name in spin_dbs:
+        try:
+            _append_samples_from_database(cursor, db_name, sample_logins)
+        except Exception as e:
+            sample_logins.append({'database': db_name, 'error': str(e)[:200]})
+
+    return {
+        'sample_logins': sample_logins,
+        'databases_checked': spin_dbs,
+    }
+
+
+def _append_samples_from_database(
+    cursor: _Cursor,
+    db_name: str,
+    sample_logins: list[dict[str, object]],
+) -> None:
+    cursor.execute(
+        f"""
+        SELECT tabname FROM {db_name}:systables
+        WHERE tabtype='T' AND tabname LIKE 'sb_m%'
+        ORDER BY tabname
+        """
+    )
+    month_tables = [
+        InformixSPINAdapter.safe_str(row[0]).strip() for row in cursor.fetchall()
+    ]
+
+    for table_name in month_tables:
+        rows = _fetch_login_rows(cursor, f'{db_name}:{table_name}')
+        if not rows:
+            continue
+        for row in rows:
+            sample_logins.append(
+                {
+                    'database': db_name,
+                    'table': table_name,
+                    'login': InformixSPINAdapter.safe_str(row[0]).strip(),
+                    'user_name': InformixSPINAdapter.safe_str(row[1]).strip(),
+                }
+            )
+        break
+
+
+def _fetch_login_rows(
+    cursor: _Cursor,
+    full_table: str,
+) -> list[tuple[object, ...]]:
+    try:
+        cursor.execute(
+            f"""
+            SELECT FIRST 100 DISTINCT login, user_name
+            FROM {full_table}
+            WHERE status_type='Start'
+              AND login IS NOT NULL
+              AND login > 0
+            """
+        )
+        return list(cursor.fetchall())
+    except Exception:
+        try:
+            cursor.execute(
+                f"""
+                SELECT FIRST 10 login, user_name
+                FROM {full_table}
+                WHERE status_type='Start'
+                  AND login IS NOT NULL
+                  AND login > 0
+                """
+            )
+            return list(cursor.fetchall())
+        except Exception:
+            return []
 
 
 @protected_router.get('/debug/raw_sample')

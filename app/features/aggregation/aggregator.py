@@ -91,9 +91,46 @@ class ResultAggregator:
         logger.info(f'Starting aggregation for batch {batch_id}')
 
         timestamp = datetime.now(UTC).strftime('%Y%m%d_%H%M%S')
-        output_filename = f'aggregated_{batch_id}_{timestamp}.csv'
-        output_path = self.output_dir / output_filename
+        output_path = self.output_dir / f'aggregated_{batch_id}_{timestamp}.csv'
 
+        total_lines, processed_lines = self._write_aggregated_csv(
+            output_path, file_contents
+        )
+
+        if processed_lines == 0:
+            output_path.unlink(missing_ok=True)
+            self._raise_if_no_valid_lines(
+                processed_lines,
+                total_lines,
+                source=f'batch {batch_id}',
+            )
+
+        file_size = output_path.stat().st_size
+        split_result = self._split_if_oversized(output_path, batch_id, timestamp)
+
+        stats: dict[str, object] = {
+            'output_path': str(output_path) if not split_result else None,
+            'split_output_paths': split_result.get('chunks') if split_result else None,
+            'total_lines': total_lines,
+            'processed_lines': processed_lines,
+            'file_size_bytes': file_size,
+            'file_size_mb': file_size / 1024 / 1024,
+            'was_split': split_result is not None,
+        }
+
+        split_info = self._format_split_info(split_result)
+        logger.info(
+            f'Aggregation complete: {processed_lines}/{total_lines} lines, '
+            f'{stats["file_size_mb"]:.2f} MB{split_info}'
+        )
+
+        return stats
+
+    def _write_aggregated_csv(
+        self,
+        output_path: Path,
+        file_contents: list[bytes],
+    ) -> tuple[int, int]:
         total_lines = 0
         processed_lines = 0
 
@@ -106,11 +143,7 @@ class ResultAggregator:
 
             for i, content in enumerate(file_contents):
                 logger.info(f'Processing file {i + 1}/{len(file_contents)}')
-
-                try:
-                    text_content = content.decode('utf-8')
-                except UnicodeDecodeError:
-                    text_content = content.decode('cp1251')
+                text_content = self._decode_file_content(content)
 
                 for line in text_content.splitlines():
                     total_lines += 1
@@ -119,69 +152,65 @@ class ResultAggregator:
                         writer.writerow(corrected_row)
                         processed_lines += 1
 
-        if processed_lines == 0:
-            output_path.unlink(missing_ok=True)
-            self._raise_if_no_valid_lines(
-                processed_lines,
-                total_lines,
-                source=f'batch {batch_id}',
-            )
+        return total_lines, processed_lines
 
+    @staticmethod
+    def _decode_file_content(content: bytes) -> str:
+        try:
+            return content.decode('utf-8')
+        except UnicodeDecodeError:
+            return content.decode('cp1251')
+
+    def _split_if_oversized(
+        self,
+        output_path: Path,
+        batch_id: str,
+        timestamp: str,
+    ) -> dict[str, object] | None:
         file_size = output_path.stat().st_size
-        split_result: dict[str, object] | None = None
+        if file_size <= MAX_FILE_SIZE_BYTES:
+            return None
 
-        if file_size > MAX_FILE_SIZE_BYTES:
-            logger.warning(
-                f'FILE SIZE EXCEEDED: {output_path.name} = {file_size / 1024 / 1024:.2f} MB '
-                f'(limit: {MAX_FILE_SIZE_BYTES / 1024 / 1024:.0f} MB). Splitting into parts...'
-            )
-
-            split_result = self._split_large_file(
-                input_path=output_path,
-                batch_id=batch_id,
-                timestamp=timestamp,
-            )
-
-            if split_result and split_result.get('success'):
-                chunks = split_result.get('chunks', [])
-                if isinstance(chunks, list):
-                    logger.info(
-                        f'FILE SPLIT COMPLETE: {output_path.name} → {len(chunks)} parts:\n'
-                        + '\n'.join(
-                            f'   • {Path(c).name} ({Path(c).stat().st_size / 1024 / 1024:.2f} MB)'
-                            for c in chunks
-                        )
-                    )
-                    output_path.unlink(missing_ok=True)
-                else:
-                    logger.error('FILE SPLIT FAILED: chunks is not a list')
-            else:
-                logger.error(
-                    f'FILE SPLIT FAILED: {split_result.get("error", "Unknown error")}'
-                )
-
-        stats: dict[str, object] = {
-            'output_path': str(output_path) if not split_result else None,
-            'split_output_paths': split_result.get('chunks') if split_result else None,
-            'total_lines': total_lines,
-            'processed_lines': processed_lines,
-            'file_size_bytes': file_size,
-            'file_size_mb': file_size / 1024 / 1024,
-            'was_split': split_result is not None,
-        }
-
-        split_info = ''
-        if split_result and split_result.get('success'):
-            chunks = split_result.get('chunks')
-            if isinstance(chunks, list):
-                split_info = f' | Split into {len(chunks)} parts'
-
-        logger.info(
-            f'Aggregation complete: {processed_lines}/{total_lines} lines, '
-            f'{stats["file_size_mb"]:.2f} MB{split_info}'
+        logger.warning(
+            f'FILE SIZE EXCEEDED: {output_path.name} = {file_size / 1024 / 1024:.2f} MB '
+            f'(limit: {MAX_FILE_SIZE_BYTES / 1024 / 1024:.0f} MB). Splitting into parts...'
         )
 
-        return stats
+        split_result = self._split_large_file(
+            input_path=output_path,
+            batch_id=batch_id,
+            timestamp=timestamp,
+        )
+
+        if not split_result.get('success'):
+            logger.error(
+                f'FILE SPLIT FAILED: {split_result.get("error", "Unknown error")}'
+            )
+            return split_result
+
+        chunks = split_result.get('chunks', [])
+        if not isinstance(chunks, list):
+            logger.error('FILE SPLIT FAILED: chunks is not a list')
+            return split_result
+
+        logger.info(
+            f'FILE SPLIT COMPLETE: {output_path.name} → {len(chunks)} parts:\n'
+            + '\n'.join(
+                f'   • {Path(c).name} ({Path(c).stat().st_size / 1024 / 1024:.2f} MB)'
+                for c in chunks
+            )
+        )
+        output_path.unlink(missing_ok=True)
+        return split_result
+
+    @staticmethod
+    def _format_split_info(split_result: dict[str, object] | None) -> str:
+        if not split_result or not split_result.get('success'):
+            return ''
+        chunks = split_result.get('chunks')
+        if not isinstance(chunks, list):
+            return ''
+        return f' | Split into {len(chunks)} parts'
 
     def prepare_paths_for_matching(
         self,

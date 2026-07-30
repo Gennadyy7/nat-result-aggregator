@@ -12,6 +12,9 @@ from app.core.database_main import (
 )
 from app.models.main_service.constants import NON_TERMINAL_NAT_STATUSES
 
+PK_UUID_COMMENT = 'Primary key (UUID v4, generated automatically)'
+CASCADE_ALL_DELETE_ORPHAN = 'all, delete-orphan'
+
 
 class NatIntake(Base, TimestampMixin):
     __tablename__ = 'nat_intakes'
@@ -20,7 +23,7 @@ class NatIntake(Base, TimestampMixin):
         primary_key=True,
         default=uuid4,
         index=True,
-        comment='Primary key (UUID v4, generated automatically)',
+        comment=PK_UUID_COMMENT,
     )
 
     sender_email: Mapped[str] = mapped_column(
@@ -53,13 +56,13 @@ class NatIntake(Base, TimestampMixin):
         'NatBatch',
         back_populates='intake',
         uselist=False,
-        cascade='all, delete-orphan',
+        cascade=CASCADE_ALL_DELETE_ORPHAN,
     )
 
     row_errors: Mapped[list[NatIntakeRowError]] = relationship(
         'NatIntakeRowError',
         back_populates='intake',
-        cascade='all, delete-orphan',
+        cascade=CASCADE_ALL_DELETE_ORPHAN,
         order_by='NatIntakeRowError.row_number',
     )
 
@@ -85,7 +88,7 @@ class NatIntakeRowError(Base):
     id: Mapped[UUID] = mapped_column(
         primary_key=True,
         default=uuid4,
-        comment='Primary key (UUID v4, generated automatically)',
+        comment=PK_UUID_COMMENT,
     )
 
     intake_id: Mapped[UUID] = mapped_column(
@@ -145,7 +148,7 @@ class NatBatch(Base, TimestampMixin):
         primary_key=True,
         default=uuid4,
         index=True,
-        comment='Primary key (UUID v4, generated automatically)',
+        comment=PK_UUID_COMMENT,
     )
 
     intake_id: Mapped[UUID] = mapped_column(
@@ -199,7 +202,7 @@ class NatBatch(Base, TimestampMixin):
     tasks: Mapped[list[NatTask]] = relationship(
         'NatTask',
         back_populates='batch',
-        cascade='all, delete-orphan',
+        cascade=CASCADE_ALL_DELETE_ORPHAN,
         order_by='NatTask.created_at',
     )
 
@@ -232,7 +235,7 @@ class NatTask(Base, TimestampMixin):
         primary_key=True,
         default=uuid4,
         index=True,
-        comment='Primary key (UUID v4, generated automatically)',
+        comment=PK_UUID_COMMENT,
     )
 
     batch_id: Mapped[UUID] = mapped_column(
@@ -393,7 +396,7 @@ class NatDedupKey(Base, TimestampMixin):
     id: Mapped[UUID] = mapped_column(
         primary_key=True,
         default=uuid4,
-        comment='Primary key (UUID v4, generated automatically)',
+        comment=PK_UUID_COMMENT,
     )
 
     key_hash: Mapped[str] = mapped_column(

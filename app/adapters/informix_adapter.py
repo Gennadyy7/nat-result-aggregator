@@ -58,7 +58,6 @@ class InformixSPINAdapter:
         normalized_mac = self._normalize_mac(mac_address)
         logger.info('mac_op: querying MAC={} for today', normalized_mac)
 
-        # today = datetime.now()
         today = self._get_effective_now()
         day = today.day
         table_name = f'o_spin_3:sb_d{day:02d}'
@@ -88,7 +87,6 @@ class InformixSPINAdapter:
             'login_op: querying login={} (cleaned={}) for today', login, cleaned_login
         )
 
-        # today = datetime.now()
         today = self._get_effective_now()
         day = today.day
         table_name = f'o_spin_3:sb_d{day:02d}'
@@ -116,7 +114,6 @@ class InformixSPINAdapter:
         ip_int = self._ip_to_int(ip_address)
         logger.info('ip_op: querying IP={} (int={}) for today', ip_address, ip_int)
 
-        # today = datetime.now()
         today = self._get_effective_now()
         day = today.day
         table_name = f'o_spin_3:sb_d{day:02d}'
@@ -363,32 +360,36 @@ class InformixSPINAdapter:
         """
         tables: list[str] = []
         current = date_from.replace(hour=0, minute=0, second=0, microsecond=0)
-        # now = datetime.now()
         now = self._get_effective_now()
 
         while current <= date_to:
-            year = current.year
-            month = current.month
-            day = current.day
-
-            if year == now.year and month == now.month:
-                table = f'o_spin_3:sb_d{day:02d}'
-                if table not in tables:
-                    tables.append(table)
-                current += timedelta(days=1)
-            else:
-                table = f'spin_3_{year}:sb_m{month:02d}'
-                if table not in tables:
-                    tables.append(table)
-                if month == 12:
-                    current = current.replace(year=year + 1, month=1, day=1)
-                else:
-                    current = current.replace(month=month + 1, day=1)
-
+            table, current = self._next_partition_table(current, now)
+            if table not in tables:
+                tables.append(table)
             if current.year > date_to.year + 1:
                 break
 
         return tables
+
+    @staticmethod
+    def _next_partition_table(
+        current: datetime,
+        now: datetime,
+    ) -> tuple[str, datetime]:
+        """Возвращает таблицу для current и сдвигает дату к следующей партиции."""
+        year = current.year
+        month = current.month
+        day = current.day
+
+        if year == now.year and month == now.month:
+            return f'o_spin_3:sb_d{day:02d}', current + timedelta(days=1)
+
+        table = f'spin_3_{year}:sb_m{month:02d}'
+        if month == 12:
+            nxt = current.replace(year=year + 1, month=1, day=1)
+        else:
+            nxt = current.replace(month=month + 1, day=1)
+        return table, nxt
 
     @staticmethod
     def _row_to_session(row: tuple[object, ...]) -> dict[str, object]:
@@ -564,9 +565,31 @@ class InformixSPINAdapter:
         Возвращает dict: {(ip, ts): result_or_none}
         """
         today = self._get_effective_now()
-        pending: dict[tuple[str, int], list[str]] = {}
         regions = region_by_key or {}
+        pending = self._build_pending_lookup_tables(
+            ip_timestamp_pairs, today=today, regions=regions
+        )
+        results: dict[tuple[str, int], SpinSessionResult | None] = {}
+        if not pending:
+            return results
 
+        max_rounds = max(len(tables) for tables in pending.values())
+        for round_idx in range(max_rounds):
+            self._run_lookup_round(pending, results, round_idx)
+
+        for key in pending:
+            results.setdefault(key, None)
+
+        return results
+
+    def _build_pending_lookup_tables(
+        self,
+        ip_timestamp_pairs: list[tuple[str, int]],
+        *,
+        today: datetime,
+        regions: dict[tuple[str, int], str],
+    ) -> dict[tuple[str, int], list[str]]:
+        pending: dict[tuple[str, int], list[str]] = {}
         for ip_str, unix_ts in ip_timestamp_pairs:
             record_date = datetime.fromtimestamp(unix_ts)
             pending[(ip_str, unix_ts)] = self._get_lookup_tables_for_record(
@@ -574,41 +597,36 @@ class InformixSPINAdapter:
                 today=today,
                 region=regions.get((ip_str, unix_ts)),
             )
+        return pending
 
-        results: dict[tuple[str, int], SpinSessionResult | None] = {}
-        if not pending:
-            return results
+    def _run_lookup_round(
+        self,
+        pending: dict[tuple[str, int], list[str]],
+        results: dict[tuple[str, int], SpinSessionResult | None],
+        round_idx: int,
+    ) -> None:
+        by_table: dict[str, list[tuple[tuple[str, int], int, int]]] = {}
 
-        max_rounds = max(len(tables) for tables in pending.values())
+        for key, tables in pending.items():
+            if key in results or round_idx >= len(tables):
+                continue
+            table_name = tables[round_idx]
+            ip_str, unix_ts = key
+            by_table.setdefault(table_name, []).append(
+                (key, self._ip_to_int(ip_str), unix_ts)
+            )
 
-        for round_idx in range(max_rounds):
-            by_table: dict[str, list[tuple[tuple[str, int], int, int]]] = {}
-
-            for key, tables in pending.items():
-                if key in results or round_idx >= len(tables):
+        for table_name, items in by_table.items():
+            for key, ip_int, unix_ts in items:
+                if key in results:
                     continue
-                table_name = tables[round_idx]
-                ip_str, unix_ts = key
-                by_table.setdefault(table_name, []).append(
-                    (key, self._ip_to_int(ip_str), unix_ts)
+                result = self._find_single_session(
+                    table_name=table_name,
+                    ip_int=ip_int,
+                    target_timestamp=unix_ts,
                 )
-
-            for table_name, items in by_table.items():
-                for key, ip_int, unix_ts in items:
-                    if key in results:
-                        continue
-                    result = self._find_single_session(
-                        table_name=table_name,
-                        ip_int=ip_int,
-                        target_timestamp=unix_ts,
-                    )
-                    if result:
-                        results[key] = result
-
-        for key in pending:
-            results.setdefault(key, None)
-
-        return results
+                if result:
+                    results[key] = result
 
     def _get_lookup_tables_for_record(
         self,
@@ -652,42 +670,13 @@ class InformixSPINAdapter:
             )
             return wifi_tables
 
-        today_day = today.day
-        monthreal = today.month
-
-        tables: list[str] = []
-
-        if record_day >= 4 and monthreal == record_month:
-            for offset in range(4):
-                day = record_day - offset
-                if day < 1:
-                    break
-                table = f'o_spin_3:sb_d{day:02d}'
-                if table not in tables:
-                    tables.append(table)
-
-        elif record_day >= 4 and monthreal != record_month:
-            tables.append(f'spin_3_{record_year}:sb_m{record_month:02d}')
-
-        elif today_day < 4:
-            for day in range(record_day, 0, -1):
-                table = f'o_spin_3:sb_d{day:02d}'
-                if table not in tables:
-                    tables.append(table)
-
-            prev_month = record_month - 1
-            prev_year = record_year
-            if prev_month < 1:
-                prev_month = 12
-                prev_year -= 1
-            tables.append(f'spin_3_{prev_year}:sb_m{prev_month:02d}')
-
-        elif monthreal == record_month:
-            tables.append(f'o_spin_3:sb_d{record_day:02d}')
-
-        else:
-            tables.append(f'spin_3_{record_year}:sb_m{record_month:02d}')
-
+        tables = self._lookup_tables_for_spin_record(
+            record_day=record_day,
+            record_month=record_month,
+            record_year=record_year,
+            today_day=today.day,
+            today_month=today.month,
+        )
         logger.debug(
             'Lookup tables for record_date={} today={}: {}',
             record_date.date(),
@@ -695,6 +684,58 @@ class InformixSPINAdapter:
             tables,
         )
         return tables
+
+    @staticmethod
+    def _append_unique(tables: list[str], table: str) -> None:
+        if table not in tables:
+            tables.append(table)
+
+    @classmethod
+    def _daily_tables_backwards(
+        cls, start_day: int, count: int | None = None
+    ) -> list[str]:
+        tables: list[str] = []
+        days = (
+            range(start_day, 0, -1)
+            if count is None
+            else range(start_day, start_day - count, -1)
+        )
+        for day in days:
+            if day < 1:
+                break
+            cls._append_unique(tables, f'o_spin_3:sb_d{day:02d}')
+        return tables
+
+    @classmethod
+    def _lookup_tables_for_spin_record(
+        cls,
+        *,
+        record_day: int,
+        record_month: int,
+        record_year: int,
+        today_day: int,
+        today_month: int,
+    ) -> list[str]:
+        if record_day >= 4 and today_month == record_month:
+            return cls._daily_tables_backwards(record_day, count=4)
+
+        if record_day >= 4 and today_month != record_month:
+            return [f'spin_3_{record_year}:sb_m{record_month:02d}']
+
+        if today_day < 4:
+            tables = cls._daily_tables_backwards(record_day)
+            prev_month = record_month - 1
+            prev_year = record_year
+            if prev_month < 1:
+                prev_month = 12
+                prev_year -= 1
+            tables.append(f'spin_3_{prev_year}:sb_m{prev_month:02d}')
+            return tables
+
+        if today_month == record_month:
+            return [f'o_spin_3:sb_d{record_day:02d}']
+
+        return [f'spin_3_{record_year}:sb_m{record_month:02d}']
 
     @staticmethod
     def _build_session_match_sql(table_name: str) -> str:

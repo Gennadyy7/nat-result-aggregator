@@ -14,7 +14,7 @@ var/
 data/
 db/
 scripts/
-tests/*
+tests/
 *.egg-info/
 .installed.cfg
 *.egg
@@ -46,6 +46,10 @@ coverage.xml
 *.cover
 .hypothesis/
 .pytest_cache/
+
+# SonarQube local scanner output
+.sonar/
+.scannerwork/
 
 # Translations
 *.mo

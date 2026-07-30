@@ -24,7 +24,6 @@
 - [Формат файлов](#формат-файлов)
 - [Интеграция с основным сервисом](#интеграция-с-основным-сервисом)
 - [Аутентификация (Keycloak)](#аутентификация-keycloak)
-- [Тесты](#тесты)
 - [Отладка](#отладка)
 
 ---
@@ -41,7 +40,11 @@ REST API для поиска RADIUS-сессий по:
 - MAC-адресу (`/spin/sessions/mac_op`)
 - IP-адресу (`/spin/sessions/ip_op`)
 
-Поддерживает партиционированные таблицы Informix (дневные `sb_d*` и месячные `sb_m*`).
+Поддерживает партиционированные таблицы Informix:
+
+- дневные `o_spin_3:sb_d*`;
+- месячные `spin_3_YYYY:sb_m*`;
+- Wi‑Fi (`region=8`) — `wifi_YYYY:sb_m*`.
 
 ### 2. Агрегация результатов NAT
 
@@ -60,14 +63,16 @@ REST API для поиска RADIUS-сессий по:
 
 ```mermaid
 graph LR
-    A[Основной сервис] -->|POST /notify| B[SPIN Service]
+    A[Основной сервис] -->|POST /notify| B[SPIN API]
     A2[Основной сервис<br/>manual upload] -->|файл + AggregationTask<br/>POST /match-spin| B
-    B -->|download| C[NAT API]
-    B -->|aggregate / split| D[aggregated/*.csv]
+    B -->|enqueue| Q[(aggregation_queue)]
+    W[spin_worker] -->|claim / lease| Q
+    W -->|download| C[NAT API]
+    W -->|aggregate / split| D[aggregated/*.csv]
     A2 --> D
-    B -->|SPIN matching| E[Informix SPIN3]
-    E -->|login, MAC, region| B
-    B -->|*_spin_matched.csv| D
+    W -->|SPIN matching| E[Informix SPIN3]
+    E -->|login, MAC, region| W
+    W -->|*_spin_matched.csv| D
     A -->|GET /status| B
     A2 -->|GET /status| B
 ```
@@ -91,7 +96,7 @@ cp .env.example .env.real
 ```bash
 docker compose -f docker-compose.real.yml --env-file .env.real up -d --build
 docker compose -f docker-compose.real.yml ps
-docker compose -f docker-compose.real.yml logs -f spin_service
+docker compose -f docker-compose.real.yml logs -f spin_service spin_worker
 ```
 
 Порт с хоста: **8004** → контейнер **8002**.
@@ -134,15 +139,17 @@ curl -H "Authorization: Bearer <service_account_token>" \
 │                        SPIN Service                              │
 │  ┌─────────────────────┐  ┌──────────────────────────────────┐ │
 │  │ Informix Adapter    │  │ Aggregation Module               │ │
-│  │ • 4 режима поиска   │  │ • notify: download→agg→SPIN      │ │
-│  │ • batch SPIN match  │  │ • match-spin: split?→SPIN        │ │
-│  └─────────────────────┘  │ • BackgroundTasks + polling      │ │
-│           │               └──────────────────────────────────┘ │
-│           ▼                            │                         │
+│  │ • 4 режима поиска   │  │ • notify / match-spin → queue    │ │
+│  │ • batch SPIN match  │  │ • durable aggregation_queue      │ │
+│  │ • WiFi region=8     │  │ • worker: lease / retry / HB     │ │
+│  └─────────────────────┘  └──────────────────────────────────┘ │
+│           │                            │                         │
+│           ▼                            ▼                         │
 │  ┌─────────────────────┐  ┌──────────────────────────────────┐ │
 │  │ Informix JDBC       │  │ PostgreSQL (asyncpg)             │ │
 │  │ (jaydebeapi)        │  │ shared DB основного сервиса      │ │
 │  │                     │  │ • aggregation_tasks              │ │
+│  │                     │  │ • aggregation_queue              │ │
 │  └─────────────────────┘  └──────────────────────────────────┘ │
 └─────────────────────────────────────────────────────────────────┘
          │                    │                    │
@@ -158,14 +165,16 @@ curl -H "Authorization: Bearer <service_account_token>" \
 └─────────────────┘
 ```
 
-Очереди Celery/APScheduler **нет** — обработка через FastAPI `BackgroundTasks`.
+Обработка идёт через **durable-очередь** `aggregation_queue` и отдельный процесс **`spin_worker`** (`python -m app.worker.main`): claim задачи, heartbeat/lease, retry с backoff. API `notify` / `match-spin` только ставит задачу в очередь и отвечает `202`.
 
 ### Структура проекта
 
 ```
 nat_result_aggregator/
 ├── app/
-│   ├── main.py
+│   ├── main.py                  # FastAPI (API)
+│   ├── worker/
+│   │   └── main.py              # durable aggregation worker
 │   ├── core/
 │   │   ├── config.py            # pydantic-settings
 │   │   ├── keycloak.py
@@ -176,23 +185,23 @@ nat_result_aggregator/
 │   │   ├── auth/                # User JWT + service account deps
 │   │   ├── spin/                # /spin/*
 │   │   └── aggregation/         # /aggregation/*
-│   │       ├── router.py        # notify, match-spin, status, debug
-│   │       ├── service.py
+│   │       ├── router.py        # notify, match-spin, status, queue, debug
+│   │       ├── service.py       # download / match / finalize
 │   │       ├── aggregator.py    # merge + split >300 MB
+│   │       ├── processing.py    # orchestration for worker
+│   │       ├── worker.py        # claim / heartbeat / retry
+│   │       ├── queue_repository.py
 │   │       ├── client.py        # NAT HTTP download
-│   │       └── models.py        # AggregationTask
+│   │       ├── errors.py        # user-facing error messages
+│   │       └── models.py        # AggregationTask, AggregationQueueEntry
 │   ├── adapters/
 │   │   └── informix_adapter.py
 │   ├── models/main_service/     # NatIntake, NatBatch, NatTask
 │   └── data/
 │       └── aggregated/          # вход/выход CSV
-├── tests/                       # unit/integration (локально; см. .gitignore)
-│   ├── test_*.py
-│   └── features/aggregation/
-│       └── test_match_spin_helpers.py
-├── alembic/                     # миграции (если используются)
+├── alembic/
 ├── .env.example
-├── docker-compose.real.yml
+├── docker-compose.real.yml      # spin_service + spin_worker
 ├── Dockerfile
 ├── pyproject.toml
 └── README.md
@@ -212,6 +221,20 @@ nat_result_aggregator/
 | `created_at` / `completed_at` | timestamptz | |
 
 Пути к файлам хранятся **только** в `output_files` (отдельного `output_file_path` / `progress_percent` нет).
+
+### Модель `aggregation_queue`
+
+Внутренняя durable-очередь воркера:
+
+| Поле | Смысл |
+|------|--------|
+| `nat_batch_id` | Связь с batch (unique) |
+| `processing_type` | `aggregation` или `spin_match` |
+| `status` | `pending` / `processing` / `completed` / `failed` |
+| `attempt_count` | Номер попытки |
+| `next_attempt_at` | Когда можно брать снова (backoff) |
+| `locked_at` / `heartbeat_at` / `worker_id` | Lease воркера |
+| `error_message` | Ошибка последней попытки |
 
 ---
 
@@ -234,6 +257,12 @@ nat_result_aggregator/
 | `KEYCLOAK_URL` / `REALM` / `CLIENT_ID` / `CLIENT_SECRET` | Backend client | ✅ если Keycloak вкл. |
 | `KEYCLOAK_SWAGGER_CLIENT_ID` / `KEYCLOAK_SWAGGER_BASE_URL` | Swagger OAuth | ✅ если Keycloak вкл. |
 | `BATCH_NOTIFY_CLIENT_ID` | Ожидаемый `azp` service account | ❌ |
+| `NAT_RESULT_AGGREGATOR_WORKER_POLL_INTERVAL_SECONDS` | Интервал опроса очереди воркером | ❌ |
+| `NAT_RESULT_AGGREGATOR_WORKER_HEARTBEAT_INTERVAL_SECONDS` | Heartbeat lease | ❌ |
+| `NAT_RESULT_AGGREGATOR_WORKER_LEASE_SECONDS` | Таймаут lease (должен быть > heartbeat) | ❌ |
+| `NAT_RESULT_AGGREGATOR_WORKER_MAX_ATTEMPTS` | Макс. попыток задачи | ❌ |
+| `NAT_RESULT_AGGREGATOR_WORKER_BACKOFF_BASE_SECONDS` | Базовая задержка retry | ❌ |
+| `NAT_RESULT_AGGREGATOR_WORKER_MAX_BACKOFF_SECONDS` | Потолок backoff | ❌ |
 
 > \* Либо одна переменная `INFORMIX_URL` (JDBC connection string).
 
@@ -263,6 +292,13 @@ KEYCLOAK_SWAGGER_CLIENT_ID=fastapi_keycloak_integration_swagger_client
 KEYCLOAK_SWAGGER_BASE_URL=http://localhost:8080
 
 BATCH_NOTIFY_CLIENT_ID=nat_batch_notify_worker_client
+
+NAT_RESULT_AGGREGATOR_WORKER_POLL_INTERVAL_SECONDS=2
+NAT_RESULT_AGGREGATOR_WORKER_HEARTBEAT_INTERVAL_SECONDS=30
+NAT_RESULT_AGGREGATOR_WORKER_LEASE_SECONDS=120
+NAT_RESULT_AGGREGATOR_WORKER_MAX_ATTEMPTS=3
+NAT_RESULT_AGGREGATOR_WORKER_BACKOFF_BASE_SECONDS=60
+NAT_RESULT_AGGREGATOR_WORKER_MAX_BACKOFF_SECONDS=900
 ```
 
 ---
@@ -271,9 +307,18 @@ BATCH_NOTIFY_CLIENT_ID=nat_batch_notify_worker_client
 
 ```bash
 docker compose -f docker-compose.real.yml --env-file .env.real up -d --build
-docker compose -f docker-compose.real.yml logs -f spin_service
+docker compose -f docker-compose.real.yml logs -f spin_service spin_worker
 docker compose -f docker-compose.real.yml down
 ```
+
+### Сервисы
+
+| Контейнер | Роль |
+|-----------|------|
+| `spin_backend_real` (`spin_service`) | FastAPI API |
+| `spin_worker_real` (`spin_worker`) | Durable worker: `python -m app.worker.main` |
+
+Оба сервиса используют один `Dockerfile` и общий volume `aggregated/`. Worker обязателен для фактической обработки `notify` / `match-spin`.
 
 ### Сети
 
@@ -289,7 +334,7 @@ docker compose -f docker-compose.real.yml down
 |-----------|------|------------|
 | `/app/data/aggregated` | `./app/data/aggregated` | Aggregated + SPIN output; **shared с main** для manual upload |
 
-Container name: `spin_backend_real`. Healthcheck: `GET http://localhost:8002/spin/health`.
+Healthcheck API: `GET http://localhost:8002/spin/health`.
 
 ---
 
@@ -300,7 +345,7 @@ Container name: `spin_backend_real`. Healthcheck: `GET http://localhost:8002/spi
 | Уровень | Эндпоинты | Требование |
 |---------|-----------|------------|
 | Публичные | `/`, `/spin/health`, `/docs`, `/openapi.json` | Без токена |
-| User JWT | `/spin/sessions/*`, `/spin/debug/*`, `/aggregation/debug/*` | `Authorization: Bearer <JWT>` |
+| User JWT | `/spin/sessions/*`, `/spin/debug/*`, `/aggregation/debug/*`, `/aggregation/queue` | `Authorization: Bearer <JWT>` |
 | Service account | `/aggregation/notify`, `/aggregation/match-spin`, `/aggregation/status/{id}` | JWT + `azp=BATCH_NOTIFY_CLIENT_ID` + роль `service:batch-notify` |
 
 При `KEYCLOAK_ENABLED=false` проверки отключены (dev).
@@ -338,7 +383,7 @@ GET /spin/health
 
 #### `POST /aggregation/notify`
 
-Полный NAT-пайплайн: download → aggregate → (split) → SPIN.
+Ставит задачу типа `aggregation` в durable-очередь. Фактическая обработка: download → aggregate → (split) → SPIN — выполняется `spin_worker`.
 
 ```http
 POST /aggregation/notify?force=false
@@ -349,33 +394,30 @@ Content-Type: application/json
 
 | Query | Описание |
 |-------|----------|
-| `force=true` | Удаляет существующий `AggregationTask` и запускает заново |
+| `force=true` | Пересоздаёт/перезапускает запись очереди и связанную обработку |
 
 `202 Accepted`:
 
 ```json
 {
   "batch_id": "...",
-  "status": "accepted_for_processing",
+  "status": "pending",
   "status_url": "/aggregation/status/...",
-  "message": "Processing started. Poll status endpoint for updates."
+  "message": "Task accepted by the durable processing queue."
 }
 ```
 
-Если задача уже есть и `force=false` → `202` с `"status": "already_processing"`.
+После claim воркером:
 
-Фон:
-
-1. `pending` → `downloading` → `aggregating`
+1. `AggregationTask`: `pending` → `downloading` → `aggregating` → `matching_spin` → `completed` / `failed`
 2. Пишет `aggregated_{batch_id}_{ts}.csv` (при >300 MB — `*_partNN.csv`)
-3. `matching_spin` → `*_spin_matched.csv`
-4. `completed` + заполненный `output_files`
+3. Matching → `*_spin_matched.csv`, заполняет `output_files`
 
 ---
 
 #### `POST /aggregation/match-spin`
 
-Только SPIN (+ split при необходимости). Агрегация и download **не** выполняются.
+Ставит задачу типа `spin_match` в очередь. Download/агрегация NAT **не** выполняются — только split (если нужно) и SPIN.
 
 ```http
 POST /aggregation/match-spin?force=false
@@ -388,12 +430,11 @@ Content-Type: application/json
 
 | Ответ | Когда |
 |-------|--------|
-| `202` `accepted_for_spin_matching` | Старт фона |
-| `202` `already_processing` | Уже идёт / `completed` без `force` |
+| `202` + статус очереди | Задача принята / уже в очереди |
 | `404` | Нет `AggregationTask` |
 | `400` | В `output_files` нет `aggregated_path` |
 
-`force=true` сбрасывает статус в `pending`, обнуляет ошибки/счётчики, оставляет только `aggregated_path` в `output_files`.
+`force=true` позволяет перезапустить обработку в очереди.
 
 ---
 
@@ -404,6 +445,10 @@ Content-Type: application/json
   "id": "...",
   "batch_id": "...",
   "status": "matching_spin",
+  "queue_status": "processing",
+  "processing_type": "aggregation",
+  "attempt_count": 1,
+  "next_attempt_at": null,
   "created_at": "2026-07-14T12:00:00+00:00",
   "completed_at": null,
   "output_files": [
@@ -418,22 +463,22 @@ Content-Type: application/json
 }
 ```
 
-При ошибке добавляется `"error": "..."`.
+При ошибке добавляется `"error": "..."`. Поля `queue_*` / `attempt_count` отражают состояние durable-очереди.
 
 ##### Статусы AggregationTask
 
 | Статус | Описание |
 |--------|----------|
-| `pending` | Создана / ждет старта |
-| `downloading` | Скачивание NAT (только `/notify`) |
-| `aggregating` | Merge CSV (только `/notify`) |
+| `pending` | Создана / ждёт старта воркера |
+| `downloading` | Скачивание NAT (только `processing_type=aggregation`) |
+| `aggregating` | Merge CSV (только aggregation) |
 | `matching_spin` | Сопоставление с Informix |
 | `completed` | Готово; смотреть `output_files[].spin_matched_path` |
 | `failed` | Ошибка; смотреть `error` |
 
 ---
 
-#### Debug
+#### Debug / очередь
 
 > User JWT.
 
@@ -441,6 +486,7 @@ Content-Type: application/json
 |----------|----------|
 | `GET /aggregation/debug/main-db` | Проверка PG + sample completed NatTask |
 | `GET /aggregation/debug/batches` | Последние NatBatch |
+| `GET /aggregation/queue` | Просмотр `aggregation_queue` (фильтр `?status=`) |
 | `GET /spin/debug/*` | Диагностика Informix |
 
 ---
@@ -452,25 +498,27 @@ Content-Type: application/json
 ```mermaid
 sequenceDiagram
     participant Main as Основной сервис
-    participant Worker as nat_batch_notify_worker
-    participant API as SPIN Service
+    participant WorkerNotify as nat_batch_notify_worker
+    participant API as SPIN API
+    participant Q as aggregation_queue
+    participant SW as spin_worker
     participant NAT as NAT API
     participant IFX as Informix
 
     Main->>Main: NatBatch, NatTasks completed + file_url
-    Worker->>API: POST /aggregation/notify
-    API-->>Worker: 202 + status_url
-    Worker->>Main: notified_at = NOW()
+    WorkerNotify->>API: POST /aggregation/notify
+    API->>Q: enqueue aggregation
+    API-->>WorkerNotify: 202 + status_url
+    WorkerNotify->>Main: notified_at = NOW()
 
-    par Background
-        API->>NAT: download file_url
-        API->>API: aggregate / split
-        API->>IFX: batch match IP+ts
-        API->>API: write *_spin_matched.csv, status=completed
-    end
+    SW->>Q: claim + heartbeat
+    SW->>NAT: download file_url
+    SW->>SW: aggregate / split
+    SW->>IFX: batch match IP+ts (+ region)
+    SW->>SW: write *_spin_matched.csv, status=completed
 
     loop Poll
-        Worker->>API: GET /status/{batch_id}
+        WorkerNotify->>API: GET /status/{batch_id}
     end
 ```
 
@@ -480,7 +528,9 @@ sequenceDiagram
 sequenceDiagram
     participant UI as Пользователь / Main UI
     participant Main as Основной сервис
-    participant API as SPIN Service
+    participant API as SPIN API
+    participant Q as aggregation_queue
+    participant SW as spin_worker
     participant FS as aggregated/
     participant IFX as Informix
 
@@ -488,14 +538,14 @@ sequenceDiagram
     Main->>FS: сохранить файл (shared volume)
     Main->>Main: fake NatBatch + AggregationTask<br/>output_files.aggregated_path
     Main->>API: POST /aggregation/match-spin
+    API->>Q: enqueue spin_match
     API-->>Main: 202
 
-    par Background
-        API->>FS: read path (split if >300 MB)
-        API->>IFX: batch match
-        API->>FS: *_spin_matched.csv
-        API->>Main: AggregationTask completed + output_files
-    end
+    SW->>Q: claim
+    SW->>FS: read path (split if >300 MB)
+    SW->>IFX: batch match
+    SW->>FS: *_spin_matched.csv
+    SW->>Main: AggregationTask completed + output_files
 
     loop Poll
         Main->>API: GET /status/{batch_id}
@@ -505,16 +555,23 @@ sequenceDiagram
 ### Логика SPIN matching (общая)
 
 1. Читает CSV (`utf-8-sig` или `cp1251`), колонки: timestamp, IP, …, region (8-й столбец, default `"6"`).
-2. Батчи по 100 → Informix: ближайшая Start ≤ ts или Stop ≥ ts.
-3. Пишет `login;framed_ip;timestamp;status_type;station_id;region;` в CP1251.
-4. Ненайденные / неполные сессии в выход **не** попадают.
+2. Батчи по 100 → Informix по правилу:
+   - приоритет: последняя `Start` с `timestamp <= target`;
+   - иначе первая `Stop` с `timestamp >= target`.
+3. Выбор таблиц:
+   - текущий месяц → дневные `o_spin_3:sb_dDD` (с учётом окна дней / начала месяца);
+   - прошлые месяцы → `spin_3_YYYY:sb_mMM`;
+   - `region=8` (Wi‑Fi) → только `wifi_YYYY:sb_mMM`.
+4. Пишет `login;framed_ip;timestamp;status_type;station_id;region;` в CP1251.
+5. Ненайденные / неполные сессии в выход **не** попадают.
 
 | Ситуация | Поведение |
 |----------|-----------|
 | Нет валидных строк | `matched=0`, задача может завершиться без полезного файла |
 | Сессия не найдена | Строка пропускается |
-| Ошибка Informix (после ретраев) | `failed` + `error_message` |
+| Ошибка Informix (после ретраев воркера) | `failed` + `error_message` |
 | Файл > 300 MB | Split на ≤10 parts ~250 MB (как после NAT-агрегации) |
+| Воркер упал / lease истёк | Recover stale lease → повторная попытка (до `WORKER_MAX_ATTEMPTS`) |
 
 ---
 
@@ -694,30 +751,26 @@ curl -X POST "http://localhost:8080/realms/fastapi_keycloak_integration_realm/pr
 
 ---
 
-## Тесты
-
-```bash
-poetry run pytest tests/ -q
-```
-
-В каталоге `tests/` — проверки auth, config, health, aggregation helpers (в т.ч. match-spin: extract paths, resolve path, count lines) и др. Каталог может быть в `.gitignore` — убедитесь, что тесты есть локально перед запуском.
-
----
-
 ## Отладка
 
 ```bash
 # JWT debug (при KEYCLOAK_ENABLED=true)
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/main-db
 curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/batches
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/queue
 
 ls ./app/data/aggregated/
 
 docker logs -f spin_backend_real
+docker logs -f spin_worker_real
 
 docker exec -it app_db psql -U app_user -d app_db -c \
   "SELECT nat_batch_id, status, matched_count, total_to_match, output_files
    FROM aggregation_tasks ORDER BY created_at DESC LIMIT 10;"
+
+docker exec -it app_db psql -U app_user -d app_db -c \
+  "SELECT nat_batch_id, processing_type, status, attempt_count, worker_id
+   FROM aggregation_queue ORDER BY created_at DESC LIMIT 10;"
 ```
 
 ### Типичные проблемы
@@ -729,7 +782,8 @@ docker exec -it app_db psql -U app_user -d app_db -c \
 | `404` на match-spin | Main не создал `AggregationTask` |
 | `400` на match-spin | Нет `aggregated_path` в `output_files` |
 | `Path is outside output directory` | Путь не под `/app/data/aggregated` |
-| `matched_count = 0` | Нет сессий в SPIN3 / `SPIN_TEST_MODE` |
-| Зависший статус | `?force=true` на notify или match-spin |
+| `matched_count = 0` | Нет сессий в SPIN3 / `SPIN_TEST_MODE` / region Wi‑Fi |
+| Задача в `pending` долго | Запущен ли контейнер `spin_worker` |
+| Зависший `processing` | Lease / heartbeat; `?force=true` на notify или match-spin |
 
-Схему `aggregation_tasks` меняйте через миграции/модели проекта, а не через устаревшие `SERIAL` + `output_file_path` скрипты.
+Схему `aggregation_tasks` / `aggregation_queue` меняйте через миграции/модели проекта, а не через устаревшие `SERIAL` + `output_file_path` скрипты.
