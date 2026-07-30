@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import JSONResponse
@@ -288,8 +288,8 @@ def debug_test_query(
                 db_check['sb_m01_ts_range'] = {
                     'min': min_ts,
                     'max': max_ts,
-                    'min_readable': datetime.utcfromtimestamp(min_ts).isoformat() + 'Z',
-                    'max_readable': datetime.utcfromtimestamp(max_ts).isoformat() + 'Z',
+                    'min_readable': datetime.fromtimestamp(min_ts, UTC).isoformat(),
+                    'max_readable': datetime.fromtimestamp(max_ts, UTC).isoformat(),
                     'overlap_with_our_range': not (ts_to < min_ts or ts_from > max_ts),
                 }
         except Exception as e:

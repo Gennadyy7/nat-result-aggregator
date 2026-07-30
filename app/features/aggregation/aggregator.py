@@ -1,5 +1,6 @@
+import asyncio
 import csv
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 
 from app.core.logging import get_logger
@@ -77,9 +78,19 @@ class ResultAggregator:
         batch_id: str,
         file_contents: list[bytes],
     ) -> dict[str, object]:
+        """Async-обёртка: синхронный I/O выполняется в отдельном потоке."""
+        return await asyncio.to_thread(
+            self._aggregate_files_sync, batch_id, file_contents
+        )
+
+    def _aggregate_files_sync(
+        self,
+        batch_id: str,
+        file_contents: list[bytes],
+    ) -> dict[str, object]:
         logger.info(f'Starting aggregation for batch {batch_id}')
 
-        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        timestamp = datetime.now(UTC).strftime('%Y%m%d_%H%M%S')
         output_filename = f'aggregated_{batch_id}_{timestamp}.csv'
         output_path = self.output_dir / output_filename
 
@@ -195,7 +206,7 @@ class ResultAggregator:
             f'(limit: {MAX_FILE_SIZE_BYTES / 1024 / 1024:.0f} MB). Splitting into parts...'
         )
 
-        timestamp = datetime.utcnow().strftime('%Y%m%d_%H%M%S')
+        timestamp = datetime.now(UTC).strftime('%Y%m%d_%H%M%S')
         split_result = self._split_large_file(
             input_path=input_path,
             batch_id=batch_id,

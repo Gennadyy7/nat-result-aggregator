@@ -217,54 +217,63 @@ class AggregationService:
                     raise Exception(error_msg)
 
         output_file = input_file.replace('.csv', '_spin_matched.csv')
-        with open(output_file, 'w', encoding='cp1251', newline='') as f:
-            writer = csv.writer(f, delimiter=';')
-            for session, region in results.values():
-                if session:
-                    if not all(
-                        [
-                            session.get('login'),
-                            session.get('framed_ip'),
-                            session.get('timestamp'),
-                            session.get('status_type'),
-                            session.get('station_id'),
-                        ]
-                    ):
-                        logger.warning(f'Skipping incomplete session record: {session}')
-                        continue
-
-                    writer.writerow(
-                        [
-                            session['login'],
-                            session['framed_ip'],
-                            session['timestamp'],
-                            session['status_type'],
-                            session['station_id'],
-                            region,
-                            '',
-                        ]
-                    )
+        written_count = await asyncio.to_thread(
+            self._write_spin_matched_csv, output_file, results
+        )
 
         matched_count = len([r for r, _ in results.values() if r])
+        skipped_count = matched_count - written_count
         logger.info(f'SPIN3 matching completed: {matched_count}/{total} matched')
-
-        output_file_path = Path(output_file)
-        if output_file_path.exists():
-            with open(output_file_path, encoding='cp1251') as f:
-                final_line_count = sum(1 for _ in f)
-            skipped_count = matched_count - final_line_count
-            logger.info(
-                f'Output file written: {final_line_count} records '
-                f'({skipped_count} skipped due to validation)'
-            )
+        logger.info(
+            f'Output file written: {written_count} records '
+            f'({skipped_count} skipped due to validation)'
+        )
 
         return {
             'matched': matched_count,
             'total': total,
             'output_file': output_file,
-            'written_count': final_line_count,
+            'written_count': written_count,
             'skipped_count': skipped_count,
         }
+
+    @staticmethod
+    def _write_spin_matched_csv(
+        output_file: str,
+        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+    ) -> int:
+        """Синхронная запись итогового CSV; вызывается через asyncio.to_thread."""
+        written_count = 0
+        with open(output_file, 'w', encoding='cp1251', newline='') as f:
+            writer = csv.writer(f, delimiter=';')
+            for session, region in results.values():
+                if not session:
+                    continue
+                if not all(
+                    [
+                        session.get('login'),
+                        session.get('framed_ip'),
+                        session.get('timestamp'),
+                        session.get('status_type'),
+                        session.get('station_id'),
+                    ]
+                ):
+                    logger.warning(f'Skipping incomplete session record: {session}')
+                    continue
+
+                writer.writerow(
+                    [
+                        session['login'],
+                        session['framed_ip'],
+                        session['timestamp'],
+                        session['status_type'],
+                        session['station_id'],
+                        region,
+                        '',
+                    ]
+                )
+                written_count += 1
+        return written_count
 
     async def get_task(self, batch_id: UUID) -> AggregationTask | None:
         """Возвращает AggregationTask по batch_id или None."""
