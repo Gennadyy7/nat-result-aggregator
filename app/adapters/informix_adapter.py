@@ -639,16 +639,16 @@ class InformixSPINAdapter:
 
         WiFi (region=8): всегда только месячная wifi_{year}:sb_m{month}.
 
-        Ветка 1: _day >= 4 и месяц записи == текущий месяц
-            → дневные o_spin_3:sb_d{_day} .. sb_d{_day-3}
+        Ветка 1: _day >= 6 и месяц записи == текущий месяц
+            → дневные o_spin_3:sb_d{_day} .. sb_d{_day-5}
 
-        Ветка 2: _day >= 4 и месяц записи != текущий месяц
+        Ветка 2: _day >= 6 и месяц записи != текущий месяц
             → месячная spin_3_{year}:sb_m{month} месяца записи
 
-        Ветка 3: сегодня 1–3-е число (day < 4)
+        Ветка 3: сегодня 1–5-е число (day < 6)
             → дневные от _day до 1, затем месячная предыдущего месяца
 
-        Fallback: запись в текущем месяце с _day < 4 при today >= 4
+        Fallback: запись в текущем месяце с _day < 6 при today >= 6
             → дневная таблица дня записи (пробел в Java, нужен на практике)
         """
         today = today or self._get_effective_now()
@@ -716,13 +716,13 @@ class InformixSPINAdapter:
         today_day: int,
         today_month: int,
     ) -> list[str]:
-        if record_day >= 4 and today_month == record_month:
-            return cls._daily_tables_backwards(record_day, count=4)
+        if record_day >= 6 and today_month == record_month:
+            return cls._daily_tables_backwards(record_day, count=6)
 
-        if record_day >= 4 and today_month != record_month:
+        if record_day >= 6 and today_month != record_month:
             return [f'spin_3_{record_year}:sb_m{record_month:02d}']
 
-        if today_day < 4:
+        if today_day < 6:
             tables = cls._daily_tables_backwards(record_day)
             prev_month = record_month - 1
             prev_year = record_year
