@@ -193,7 +193,16 @@ class AggregationService:
             ts_str = row[0].strip().lstrip('\ufeff')
             ip = row[1].strip().strip('"')
             region = row[7].strip().strip('"') if len(row) > 7 else '6'
-            dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
+            dt = None
+            for fmt in ('%d.%m.%Y %H:%M:%S', '%Y-%m-%d %H:%M:%S'):
+                try:
+                    dt = datetime.strptime(ts_str, fmt)
+                    break
+                except ValueError:
+                    continue
+            if dt is None:
+                logger.warning(f'Cannot parse timestamp "{ts_str}" in row: {row}')
+                return None
             return ip, int(dt.timestamp()), region
         except Exception as e:
             logger.warning(f'Skipping malformed row: {row} ({e})')

@@ -357,6 +357,24 @@ class ResultAggregator:
 
         return chunk_path
 
+    @staticmethod
+    def _reformat_timestamp(ts_str: str) -> str:
+        """
+        Преобразует дату из формата YYYY-MM-DD HH:MM:SS
+        в формат DD.MM.YYYY HH:MM:SS (как в SPIN).
+        Если дата уже в нужном формате — возвращает как есть.
+        """
+        ts_str = ts_str.strip()
+        if not ts_str:
+            return ts_str
+        if len(ts_str) == 19 and ts_str[2] == '.' and ts_str[5] == '.':
+            return ts_str
+        try:
+            dt = datetime.strptime(ts_str, '%Y-%m-%d %H:%M:%S')
+            return dt.strftime('%d.%m.%Y %H:%M:%S')
+        except ValueError:
+            return ts_str
+
     def _correct_line(self, line: str) -> list[str] | None:
         if not line:
             return None
@@ -391,6 +409,8 @@ class ResultAggregator:
         corrected_parts: list[str] = []
         for i, part in enumerate(parts):
             cleaned = part.strip().strip('"')
+            if i == 0:
+                cleaned = self._reformat_timestamp(cleaned)
 
             if i in ip_indices and not cleaned:
                 cleaned = '0'
