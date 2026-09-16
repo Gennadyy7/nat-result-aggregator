@@ -553,19 +553,12 @@ class InformixSPINAdapter:
         """
         Пакетный поиск сессий по IP+timestamp.
 
-        Для каждой пары (IP, timestamp) находит сессию, которая была
-        АКТИВНА в момент target_timestamp:
-        - Start <= target_timestamp
-        - Stop IS NULL OR Stop > target_timestamp
-
-        Если подходящей активной сессии нет, возвращается None.
+        Для каждой пары (IP, timestamp) находит:
+        - последнюю сессию Start с timestamp <= заданного, ИЛИ
+        - первую сессию Stop с timestamp >= заданного
 
         Список таблиц для каждой записи определяется по дате записи (логика sqlSPIN3).
         Для region=8 (WiFi) — только месячные wifi_{year}:sb_m{MM}.
-        Поиск идёт волнами по таблицам: сначала первая таблица для всех записей,
-        затем вторая для оставшихся без результата и т.д.
-
-        Возвращает dict: {(ip, ts): result_or_none}
         """
         today = self._get_effective_now()
         regions = region_by_key or {}
@@ -742,25 +735,22 @@ class InformixSPINAdapter:
 
     @staticmethod
     def _build_session_match_sql(table_name: str) -> str:
-        """
-        Ищет сессию, которая была АКТИВНА в момент target_timestamp.
-        Критерии: Start <= target AND (Stop IS NULL OR Stop > target).
-        """
+        """Один запрос: Start (max ts <= target) или Stop (min ts >= target)."""
         if not all(c.isalnum() or c in ('_', ':') for c in table_name):
             raise ValueError(f'Invalid table name: {table_name}')
 
         return f"""
-            SELECT FIRST 1 s.user_name, s.framed_ip, s.timestamp, s.status_type, s.station_id
-            FROM {table_name} s
-            LEFT JOIN {table_name} st ON (
-                s.session_id = st.session_id
-                AND st.status_type = 'Stop'
-            )
-            WHERE s.framed_ip = ?
-              AND s.status_type = 'Start'
-              AND s.timestamp <= ?
-              AND (st.timestamp IS NULL OR st.timestamp > ?)
-            ORDER BY s.timestamp DESC
+            SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+            FROM {table_name}
+            WHERE framed_ip = ?
+              AND (
+                (status_type = 'Start' AND timestamp <= ?)
+                OR
+                (status_type = 'Stop' AND timestamp >= ?)
+              )
+            ORDER BY
+                CASE status_type WHEN 'Start' THEN 0 ELSE 1 END,
+                CASE status_type WHEN 'Start' THEN -timestamp ELSE timestamp END
         """
 
     @staticmethod
