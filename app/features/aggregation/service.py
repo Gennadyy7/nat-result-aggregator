@@ -1,6 +1,6 @@
 import asyncio
 import csv
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
 from typing import cast
@@ -21,6 +21,7 @@ from .errors import to_user_error_message
 from .models import AggregationTask
 
 logger = get_logger(__name__)
+BELARUS_TZ = timezone(timedelta(hours=3))
 
 MAX_SPIN_TRANSFER_RETRIES = 3
 SPIN_TRANSFER_RETRY_DELAY_SEC = 60
@@ -203,6 +204,7 @@ class AggregationService:
             if dt is None:
                 logger.warning(f'Cannot parse timestamp "{ts_str}" in row: {row}')
                 return None
+            dt = dt.replace(tzinfo=BELARUS_TZ)
             return ip, int(dt.timestamp()), region
         except Exception as e:
             logger.warning(f'Skipping malformed row: {row} ({e})')

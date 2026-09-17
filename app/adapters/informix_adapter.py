@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address
 import os
 from typing import TypedDict
@@ -10,6 +10,7 @@ from app.core.logging import get_logger
 from app.models.main_service.constants import NatRegionCode
 
 logger = get_logger(__name__)
+BELARUS_TZ = timezone(timedelta(hours=3))
 
 
 class SpinSessionResult(TypedDict, total=False):
@@ -45,7 +46,7 @@ class InformixSPINAdapter:
         return self._conn
 
     def _get_effective_now(self) -> datetime:
-        now = datetime.now()
+        now = datetime.now(tz=BELARUS_TZ)
         if os.getenv('SPIN_TEST_MODE', '').lower() == 'true':
             now = now.replace(year=2025)
         return now
@@ -480,7 +481,7 @@ class InformixSPINAdapter:
         if ts == 0:
             return ''
         try:
-            dt = datetime.fromtimestamp(ts)
+            dt = datetime.fromtimestamp(ts, tz=BELARUS_TZ)
             return dt.strftime('%d.%m.%Y %H:%M:%S')
         except (ValueError, OSError, OverflowError):
             return ''
@@ -587,7 +588,7 @@ class InformixSPINAdapter:
     ) -> dict[tuple[str, int], list[str]]:
         pending: dict[tuple[str, int], list[str]] = {}
         for ip_str, unix_ts in ip_timestamp_pairs:
-            record_date = datetime.fromtimestamp(unix_ts)
+            record_date = datetime.fromtimestamp(unix_ts, tz=BELARUS_TZ)
             pending[(ip_str, unix_ts)] = self._get_lookup_tables_for_record(
                 record_date,
                 today=today,

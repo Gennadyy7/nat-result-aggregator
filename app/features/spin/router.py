@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import datetime, timedelta, timezone
 from typing import Protocol
 
 from fastapi import APIRouter, Depends, Query
@@ -16,6 +16,7 @@ protected_router = APIRouter(
     tags=['spin'],
     dependencies=[Depends(get_user)],
 )
+BELARUS_TZ = timezone(timedelta(hours=3))
 
 
 class _Cursor(Protocol):
@@ -295,8 +296,12 @@ def debug_test_query(
                 db_check['sb_m01_ts_range'] = {
                     'min': min_ts,
                     'max': max_ts,
-                    'min_readable': datetime.fromtimestamp(min_ts, UTC).isoformat(),
-                    'max_readable': datetime.fromtimestamp(max_ts, UTC).isoformat(),
+                    'min_readable': datetime.fromtimestamp(
+                        min_ts, tz=BELARUS_TZ
+                    ).isoformat(),
+                    'max_readable': datetime.fromtimestamp(
+                        max_ts, tz=BELARUS_TZ
+                    ).isoformat(),
                     'overlap_with_our_range': not (ts_to < min_ts or ts_from > max_ts),
                 }
         except Exception as e:
