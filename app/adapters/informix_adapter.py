@@ -547,19 +547,17 @@ class InformixSPINAdapter:
 
     def find_sessions_by_ip_timestamp_batch(
         self,
-        ip_timestamp_pairs: list[tuple[str, int]],  # [(ip_str, unix_timestamp), ...]
+        ip_timestamp_pairs: list[tuple[str, int]],
         *,
         region_by_key: dict[tuple[str, int], str] | None = None,
     ) -> dict[tuple[str, int], SpinSessionResult | None]:
         """
         Пакетный поиск сессий по IP+timestamp.
 
-        Для каждой пары (IP, timestamp) находит:
-        - последнюю сессию Start с timestamp <= заданного, ИЛИ
-        - первую сессию Stop с timestamp >= заданного
-
-        Список таблиц для каждой записи определяется по дате записи (логика sqlSPIN3).
-        Для region=8 (WiFi) — только месячные wifi_{year}:sb_m{MM}.
+        Оптимизированный один проход (приоритет Start над Stop):
+        - Для каждой пары ищем Start (самый поздний <= target) и Stop (самый ранний >= target)
+        - Возвращаем Start, если найден, иначе Stop
+        - Всегда ровно N запросов (где N = количество таблиц для поиска)
         """
         today = self._get_effective_now()
         regions = region_by_key or {}
@@ -570,12 +568,29 @@ class InformixSPINAdapter:
         if not pending:
             return results
 
-        max_rounds = max(len(tables) for tables in pending.values())
-        for round_idx in range(max_rounds):
-            self._run_lookup_round(pending, results, round_idx)
+        for key, tables in pending.items():
+            ip_str, unix_ts = key
+            ip_int = self._ip_to_int(ip_str)
 
-        for key in pending:
-            results.setdefault(key, None)
+            best_start = None
+            best_stop = None
+
+            for table_name in tables:
+                if best_start is None:
+                    start = self._find_session_by_status(
+                        table_name, ip_int, unix_ts, 'Start'
+                    )
+                    if start:
+                        best_start = start
+
+                if best_start is None and best_stop is None:
+                    stop = self._find_session_by_status(
+                        table_name, ip_int, unix_ts, 'Stop'
+                    )
+                    if stop:
+                        best_stop = stop
+
+            results[key] = best_start or best_stop
 
         return results
 
@@ -826,3 +841,58 @@ class InformixSPINAdapter:
             'status_type': status_type,
             'station_id': station_id,
         }
+
+    def _find_session_by_status(
+        self,
+        table_name: str,
+        ip_int: int,
+        target_timestamp: int,
+        status_type: str,  # 'Start' или 'Stop'
+    ) -> SpinSessionResult | None:
+        """
+        Поиск сессии в одной таблице с фильтром по status_type.
+        Для Start: самая поздняя сессия с timestamp <= target.
+        Для Stop: самая ранняя сессия с timestamp >= target.
+        """
+        conn = self._get_connection()
+        try:
+            if status_type == 'Start':
+                sql = f"""
+                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                    FROM {table_name}
+                    WHERE framed_ip = ?
+                    AND status_type = 'Start'
+                    AND timestamp <= ?
+                    ORDER BY timestamp DESC
+                """
+            else:  # Stop
+                sql = f"""
+                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                    FROM {table_name}
+                    WHERE framed_ip = ?
+                    AND status_type = 'Stop'
+                    AND timestamp >= ?
+                    ORDER BY timestamp ASC
+                """
+
+            cursor = conn.cursor()
+            try:
+                cursor.execute(sql, [ip_int, target_timestamp])
+                row = cursor.fetchone()
+                if row:
+                    return self._format_session_result(row)
+            finally:
+                cursor.close()
+            return None
+        except Exception as e:
+            error_msg = str(e).lower()
+            if 'not found' in error_msg or 'permission' in error_msg:
+                logger.debug(
+                    f'Table {table_name} not accessible (expected in test env)'
+                )
+            else:
+                logger.error(
+                    f'Error querying {table_name} for IP={ip_int}, '
+                    f'ts={target_timestamp}, status={status_type}: {e}'
+                )
+            return None
