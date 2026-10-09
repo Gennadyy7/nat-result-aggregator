@@ -682,6 +682,16 @@ class InformixSPINAdapter:
             )
             return wifi_tables
 
+        if record_year < today.year:
+            archived_table = [f'spin_3_{record_year}:sb_m{record_month:02d}']
+            logger.debug(
+                'Lookup tables for PREVIOUS YEAR record_date={} today={}: {}',
+                record_date.date(),
+                today.date(),
+                archived_table,
+            )
+            return archived_table
+
         tables = self._lookup_tables_for_spin_record(
             record_day=record_day,
             record_month=record_month,
