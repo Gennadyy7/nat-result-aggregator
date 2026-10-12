@@ -867,7 +867,7 @@ class InformixSPINAdapter:
         table_name: str,
         ip_int: int,
         target_timestamp: int,
-        status_type: str,  # 'Start' или 'Stop'
+        status_type: str,
     ) -> SpinSessionResult | None:
         """
         Поиск сессии в одной таблице с фильтром по status_type.
@@ -875,29 +875,35 @@ class InformixSPINAdapter:
         Для Stop: самая ранняя сессия с timestamp >= target.
         """
         conn = self._get_connection()
+        max_session_duration = 6 * 24 * 60 * 60
+
         try:
             if status_type == 'Start':
                 sql = f"""
-                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                    FROM {table_name}
-                    WHERE framed_ip = ?
-                    AND status_type = 'Start'
-                    AND timestamp <= ?
-                    ORDER BY timestamp DESC
+                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                FROM {table_name}
+                WHERE framed_ip = ?
+                AND status_type = 'Start'
+                AND timestamp <= ?
+                AND timestamp >= (? - {max_session_duration})
+                ORDER BY timestamp DESC
                 """
-            else:  # Stop
+                params = [ip_int, target_timestamp, target_timestamp]
+            else:
                 sql = f"""
-                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                    FROM {table_name}
-                    WHERE framed_ip = ?
-                    AND status_type = 'Stop'
-                    AND timestamp >= ?
-                    ORDER BY timestamp ASC
+                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                FROM {table_name}
+                WHERE framed_ip = ?
+                AND status_type = 'Stop'
+                AND timestamp >= ?
+                AND timestamp <= (? + {max_session_duration})
+                ORDER BY timestamp ASC
                 """
+                params = [ip_int, target_timestamp, target_timestamp]
 
             cursor = conn.cursor()
             try:
-                cursor.execute(sql, [ip_int, target_timestamp])
+                cursor.execute(sql, params)
                 row = cursor.fetchone()
                 if row:
                     return self._format_session_result(row)
@@ -907,12 +913,7 @@ class InformixSPINAdapter:
         except Exception as e:
             error_msg = str(e).lower()
             if 'not found' in error_msg or 'permission' in error_msg:
-                logger.debug(
-                    f'Table {table_name} not accessible (expected in test env)'
-                )
+                logger.debug(f'Table {table_name} not accessible')
             else:
-                logger.error(
-                    f'Error querying {table_name} for IP={ip_int}, '
-                    f'ts={target_timestamp}, status={status_type}: {e}'
-                )
+                logger.error(f'Error querying {table_name}: {e}')
             return None
