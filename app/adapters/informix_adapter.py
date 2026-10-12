@@ -765,15 +765,17 @@ class InformixSPINAdapter:
         if not all(c.isalnum() or c in ('_', ':') for c in table_name):
             raise ValueError(f'Invalid table name: {table_name}')
 
+        max_session_duration = 6 * 24 * 60 * 60
+
         return f"""
             SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
             FROM {table_name}
             WHERE framed_ip = ?
-              AND (
-                (status_type = 'Start' AND timestamp <= ?)
+            AND (
+                (status_type = 'Start' AND timestamp <= ? AND timestamp >= (? - {max_session_duration}))
                 OR
-                (status_type = 'Stop' AND timestamp >= ?)
-              )
+                (status_type = 'Stop' AND timestamp >= ? AND timestamp <= (? + {max_session_duration}))
+            )
             ORDER BY
                 CASE status_type WHEN 'Start' THEN 0 ELSE 1 END,
                 CASE status_type WHEN 'Start' THEN -timestamp ELSE timestamp END
@@ -815,13 +817,21 @@ class InformixSPINAdapter:
             sql = self._build_session_match_sql(table_name)
             cursor = conn.cursor()
             try:
-                cursor.execute(sql, [ip_int, target_timestamp, target_timestamp])
+                cursor.execute(
+                    sql,
+                    [
+                        ip_int,
+                        target_timestamp,
+                        target_timestamp,
+                        target_timestamp,
+                        target_timestamp,
+                    ],
+                )
                 row = cursor.fetchone()
                 if row:
                     return self._format_session_result(row)
             finally:
                 cursor.close()
-
             return None
 
         except Exception as e:

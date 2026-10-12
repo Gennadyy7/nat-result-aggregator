@@ -561,3 +561,128 @@ def debug_raw_full_records(
             cursor.close()
     except Exception as e:
         return {'error': str(e)}
+
+
+@protected_router.get('/debug/check_all_sessions_for_ip')
+def debug_check_all_sessions_for_ip(
+    ip: str = Query(description='IP адрес'),
+    record_date: str = Query(description='Дата NAT-записи YYYY-MM-DD HH:MM:SS'),
+    table_name: str = Query(
+        description='Таблица для проверки, например o_spin_3:sb_d10'
+    ),
+) -> dict[str, object]:
+    """
+    Показывает ВСЕ сессии для IP в конкретной таблице.
+    Разделяет их на:
+    - В диапазоне 6 дней (валидные)
+    - Вне диапазона 6 дней (невалидные)
+    """
+    try:
+        conn = informix_manager.get_connection()
+        cursor = conn.cursor()
+
+        belarus_tz = timezone(timedelta(hours=3))
+        record_dt = datetime.strptime(record_date, '%Y-%m-%d %H:%M:%S').replace(
+            tzinfo=belarus_tz
+        )
+        record_timestamp = int(record_dt.timestamp())
+
+        min_valid_ts = record_timestamp - (6 * 24 * 60 * 60)
+        max_valid_ts = record_timestamp + (6 * 24 * 60 * 60)
+
+        ip_parts = ip.split('.')
+        ip_int = (
+            (int(ip_parts[0]) << 24)
+            + (int(ip_parts[1]) << 16)
+            + (int(ip_parts[2]) << 8)
+            + int(ip_parts[3])
+        )
+
+        results = {
+            'ip': ip,
+            'ip_int': ip_int,
+            'record_date': record_date,
+            'record_timestamp': record_timestamp,
+            'table_name': table_name,
+            'valid_range': {
+                'min_timestamp': min_valid_ts,
+                'min_date': datetime.fromtimestamp(
+                    min_valid_ts, tz=belarus_tz
+                ).isoformat(),
+                'max_timestamp': max_valid_ts,
+                'max_date': datetime.fromtimestamp(
+                    max_valid_ts, tz=belarus_tz
+                ).isoformat(),
+                'max_days_diff': 6,
+            },
+            'all_sessions': [],
+            'summary': {
+                'total_sessions': 0,
+                'valid_sessions_count': 0,
+                'invalid_sessions_count': 0,
+                'oldest_session': None,
+                'newest_session': None,
+            },
+        }
+
+        cursor.execute(
+            f"""
+            SELECT user_name, framed_ip, timestamp, status_type, station_id
+            FROM {table_name}
+            WHERE framed_ip = ?
+            ORDER BY timestamp
+        """,
+            [ip_int],
+        )
+
+        all_sessions = []
+        valid_sessions = []
+        invalid_sessions = []
+
+        for row in cursor.fetchall():
+            ts_val = int(row[2]) if row[2] else 0
+            session_date = datetime.fromtimestamp(ts_val, tz=belarus_tz)
+            days_diff = abs((session_date - record_dt).days)
+
+            session_info = {
+                'user_name': str(row[0]),
+                'framed_ip': str(row[1]),
+                'timestamp': ts_val,
+                'timestamp_readable': session_date.isoformat(),
+                'status_type': str(row[3]),
+                'station_id': str(row[4]),
+                'days_diff_from_record': days_diff,
+            }
+
+            all_sessions.append(session_info)
+
+            if min_valid_ts <= ts_val <= max_valid_ts:
+                session_info['is_valid'] = True
+                session_info['reason'] = 'Within 6-day range'
+                valid_sessions.append(session_info)
+            else:
+                session_info['is_valid'] = False
+                session_info['reason'] = 'Outside 6-day range'
+                invalid_sessions.append(session_info)
+
+        results['all_sessions'] = all_sessions
+        results['valid_sessions'] = valid_sessions
+        results['invalid_sessions'] = invalid_sessions
+
+        results['summary'] = {
+            'total_sessions': len(all_sessions),
+            'valid_sessions_count': len(valid_sessions),
+            'invalid_sessions_count': len(invalid_sessions),
+            'oldest_session': all_sessions[0]['timestamp_readable']
+            if all_sessions
+            else None,
+            'newest_session': all_sessions[-1]['timestamp_readable']
+            if all_sessions
+            else None,
+        }
+
+        cursor.close()
+        return results
+
+    except Exception as e:
+        return {'error': str(e)}
