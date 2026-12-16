@@ -1,15 +1,17 @@
 import asyncio
+from collections.abc import Sequence
 import csv
 from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
-from typing import cast
+from typing import Protocol, cast
 from uuid import UUID
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.informix_adapter import InformixSPINAdapter, SpinSessionResult
+from app.core.config import settings
 from app.core.database_main import main_db_manager
 from app.core.logging import get_logger
 from app.models.main_service.constants import NatTaskStatus
@@ -25,6 +27,10 @@ BELARUS_TZ = timezone(timedelta(hours=3))
 
 MAX_SPIN_TRANSFER_RETRIES = 3
 SPIN_TRANSFER_RETRY_DELAY_SEC = 60
+
+
+class _CsvWriterProtocol(Protocol):
+    def writerow(self, row: Sequence[str]) -> None: ...
 
 
 class AggregationService:
@@ -138,11 +144,22 @@ class AggregationService:
 
         results = await self._match_rows_with_retries(rows_with_region)
         output_file = input_file.replace('.csv', '_spin_matched.csv')
+        deduplicate = settings.SPIN_MATCH_DEDUPLICATE_OUTPUT
         written_count = await asyncio.to_thread(
-            self._write_spin_matched_csv, output_file, results
+            self._write_spin_matched_csv,
+            output_file,
+            results,
+            rows_with_region=rows_with_region,
+            deduplicate=deduplicate,
         )
-
-        matched_count = len([r for r, _ in results.values() if r])
+        if deduplicate:
+            matched_count = len([r for r, _ in results.values() if r])
+        else:
+            matched_count = sum(
+                1
+                for ip, ts, _region in rows_with_region
+                if results.get((ip, ts), (None, ''))[0]
+            )
         skipped_count = matched_count - written_count
         logger.info(f'SPIN3 matching completed: {matched_count}/{total} matched')
         logger.info(
@@ -270,39 +287,90 @@ class AggregationService:
     def _write_spin_matched_csv(
         output_file: str,
         results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+        *,
+        rows_with_region: list[tuple[str, int, str]],
+        deduplicate: bool,
     ) -> int:
         """Синхронная запись итогового CSV; вызывается через asyncio.to_thread."""
         written_count = 0
         with open(output_file, 'w', encoding='cp1251', newline='') as f:
             writer = csv.writer(f, delimiter=';')
-            for session, region in results.values():
-                if not session:
-                    continue
-                if not all(
-                    [
-                        session.get('login'),
-                        session.get('framed_ip'),
-                        session.get('timestamp'),
-                        session.get('status_type'),
-                        session.get('station_id'),
-                    ]
-                ):
-                    logger.warning(f'Skipping incomplete session record: {session}')
-                    continue
-
-                writer.writerow(
-                    [
-                        session['login'],
-                        session['framed_ip'],
-                        session['timestamp'],
-                        session['status_type'],
-                        session['station_id'],
-                        region,
-                        '',
-                    ]
+            if deduplicate:
+                written_count = AggregationService._write_rows_deduplicated(
+                    writer, results
                 )
-                written_count += 1
+            else:
+                written_count = AggregationService._write_rows_per_input(
+                    writer, results, rows_with_region
+                )
         return written_count
+
+    @staticmethod
+    def _write_rows_deduplicated(
+        writer: _CsvWriterProtocol,
+        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+    ) -> int:
+        """Текущее поведение: одна строка на уникальную пару (IP, timestamp)."""
+        written = 0
+        for session, region in results.values():
+            if not session:
+                continue
+            if not AggregationService._is_complete_session(session):
+                logger.warning(f'Skipping incomplete session record: {session}')
+                continue
+            AggregationService._write_session_row(writer, session, region)
+            written += 1
+        return written
+
+    @staticmethod
+    def _write_rows_per_input(
+        writer: _CsvWriterProtocol,
+        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+        rows_with_region: list[tuple[str, int, str]],
+    ) -> int:
+        """Поведение старой системы: каждая входная строка получает запись."""
+        written = 0
+        for ip, ts, _input_region in rows_with_region:
+            entry = results.get((ip, ts))
+            if entry is None:
+                continue
+            session, region = entry
+            if not session:
+                continue
+            if not AggregationService._is_complete_session(session):
+                logger.warning(f'Skipping incomplete session record: {session}')
+                continue
+            AggregationService._write_session_row(writer, session, region)
+            written += 1
+        return written
+
+    @staticmethod
+    def _is_complete_session(session: SpinSessionResult) -> bool:
+        return bool(
+            session.get('login')
+            and session.get('framed_ip')
+            and session.get('timestamp')
+            and session.get('status_type')
+            and session.get('station_id')
+        )
+
+    @staticmethod
+    def _write_session_row(
+        writer: _CsvWriterProtocol,
+        session: SpinSessionResult,
+        region: str,
+    ) -> None:
+        writer.writerow(
+            [
+                session['login'],
+                session['framed_ip'],
+                session['timestamp'],
+                session['status_type'],
+                session['station_id'],
+                region,
+                '',
+            ]
+        )
 
     async def get_task(self, batch_id: UUID) -> AggregationTask | None:
         """Возвращает AggregationTask по batch_id или None."""
