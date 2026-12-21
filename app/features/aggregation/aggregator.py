@@ -52,7 +52,7 @@ class ResultAggregator:
                     writer.writerow(corrected_row)
                     processed_lines += 1
 
-        if processed_lines == 0:
+        if processed_lines == 0 and total_lines > 0:
             temp_path.unlink(missing_ok=True)
             self._raise_if_no_valid_lines(
                 processed_lines, total_lines, source=input_path.name
@@ -98,7 +98,7 @@ class ResultAggregator:
             output_path, file_contents
         )
 
-        if processed_lines == 0:
+        if processed_lines == 0 and total_lines > 0:
             output_path.unlink(missing_ok=True)
             self._raise_if_no_valid_lines(
                 processed_lines,

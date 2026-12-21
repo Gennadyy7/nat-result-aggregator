@@ -135,8 +135,28 @@ class AggregationService:
 
         rows_with_region = self._parse_aggregated_rows(input_file)
         if not rows_with_region:
-            logger.warning(f'No valid rows found in {input_file}')
-            return {'matched': 0, 'total': 0}
+            logger.warning(
+                f'No valid rows found in {input_file}: empty NAT result, '
+                'completing with zero matches'
+            )
+            output_file = input_file.replace('.csv', '_spin_matched.csv')
+            empty_results: dict[
+                tuple[str, int], tuple[SpinSessionResult | None, str]
+            ] = {}
+            await asyncio.to_thread(
+                self._write_spin_matched_csv,
+                output_file,
+                empty_results,
+                rows_with_region=[],
+                deduplicate=settings.SPIN_MATCH_DEDUPLICATE_OUTPUT,
+            )
+            return {
+                'matched': 0,
+                'total': 0,
+                'output_file': output_file,
+                'written_count': 0,
+                'skipped_count': 0,
+            }
 
         total = len(rows_with_region)
         await self.update_match_progress(batch_id, total=total, matched=0)
@@ -205,12 +225,16 @@ class AggregationService:
 
     @staticmethod
     def _parse_aggregated_row(row: list[str]) -> tuple[str, int, str] | None:
-        if len(row) < 8:
+        if len(row) >= 8:
+            ts_index, ip_index, region_index = 0, 1, 7
+        elif len(row) == 6:
+            ts_index, ip_index, region_index = 0, 2, 5
+        else:
             return None
         try:
-            ts_str = row[0].strip().lstrip('\ufeff')
-            ip = row[1].strip().strip('"')
-            region = row[7].strip().strip('"') if len(row) > 7 else '6'
+            ts_str = row[ts_index].strip().lstrip('\ufeff')
+            ip = row[ip_index].strip().strip('"')
+            region = row[region_index].strip().strip('"')
             dt = None
             for fmt in ('%d.%m.%Y %H:%M:%S', '%Y-%m-%d %H:%M:%S'):
                 try:
@@ -451,6 +475,11 @@ class AggregationService:
 
         output_files: list[dict[str, object]] = []
         total_matched = 0
+
+        if total_lines == 0:
+            # Пустой результат NAT: фиксируем нулевой прогресс, чтобы в API
+            # было 0, а не null, и завершаем задачу как успешную.
+            await self.update_match_progress(batch_id, total=0, matched=0)
 
         for index, file_path in enumerate(agg_paths, start=1):
             logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
