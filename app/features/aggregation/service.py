@@ -1,6 +1,8 @@
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from contextlib import AbstractAsyncContextManager
 import csv
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta, timezone
 from io import StringIO
 from pathlib import Path
@@ -11,7 +13,6 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.adapters.informix_adapter import InformixSPINAdapter, SpinSessionResult
-from app.core.config import settings
 from app.core.database_main import main_db_manager
 from app.core.logging import get_logger
 from app.models.main_service.constants import NatTaskStatus
@@ -28,20 +29,69 @@ BELARUS_TZ = timezone(timedelta(hours=3))
 MAX_SPIN_TRANSFER_RETRIES = 3
 SPIN_TRANSFER_RETRY_DELAY_SEC = 60
 
+SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+AdapterFactory = Callable[[], InformixSPINAdapter]
+
 
 class _CsvWriterProtocol(Protocol):
     def writerow(self, row: Sequence[str]) -> None: ...
 
 
+@dataclass
+class SpinMatchContext:
+    """Контекст сопоставления по всему батчу (глобальный dedup между частями сплита).
+
+    global_results — кэш результатов по уникальным парам (ip, timestamp);
+    written_keys — уникальные пары, уже записанные в итоговые файлы.
+    Повторные пары между частями не перезапрашиваются у Informix и не пишутся повторно.
+    """
+
+    global_results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]] = field(
+        default_factory=dict
+    )
+    written_keys: set[tuple[str, int]] = field(default_factory=set)
+    total_to_match: int = 0  # P: накопленные взятые в обработку строки
+    matched_count: int = 0  # M_row: накопленные сопоставленные входные строки
+
+    @property
+    def unique_input_count(self) -> int:
+        """U: уникальные пары, взятые в обработку."""
+        return len(self.global_results)
+
+    @property
+    def matched_unique_count(self) -> int:
+        """M_uniq: уникальные пары, для которых нашлась сессия."""
+        return sum(1 for session, _ in self.global_results.values() if session)
+
+    @property
+    def written_count(self) -> int:
+        """W: уникальные полные сессии, записанные в файлы."""
+        return len(self.written_keys)
+
+
 class AggregationService:
     """Бизнес-логика агрегации"""
 
-    def __init__(self, db: AsyncSession | None, output_dir: Path):
+    def __init__(
+        self,
+        db: AsyncSession | None,
+        output_dir: Path,
+        *,
+        adapter_factory: AdapterFactory = InformixSPINAdapter,
+        session_factory: SessionFactory | None = None,
+        nat_client: NATClient | None = None,
+    ):
         self.db = db
         self.output_dir = output_dir
-        self.nat_client = NATClient()  # type: ignore[no-untyped-call]
+        self.nat_client = nat_client if nat_client is not None else NATClient()  # type: ignore[no-untyped-call]
         self.aggregator = ResultAggregator(output_dir)
         self.batch_id: UUID | None = None
+        self._adapter_factory = adapter_factory
+        self._session_factory: SessionFactory = (
+            session_factory
+            if session_factory is not None
+            else main_db_manager.get_session
+        )
 
     async def update_task_status(self, batch_id: UUID, status: str) -> bool:
         """Обновляет статус задачи в БД."""
@@ -53,7 +103,7 @@ class AggregationService:
             )
             return result.rowcount > 0  # type: ignore[attr-defined, no-any-return]
         else:
-            async with main_db_manager.get_session() as db:
+            async with self._session_factory() as db:
                 result = await db.execute(
                     update(AggregationTask)
                     .where(AggregationTask.nat_batch_id == batch_id)
@@ -63,13 +113,26 @@ class AggregationService:
                 return result.rowcount > 0  # type: ignore[attr-defined, no-any-return]
 
     async def update_match_progress(
-        self, batch_id: UUID, total: int, matched: int
+        self,
+        batch_id: UUID,
+        total: int,
+        matched: int,
+        *,
+        unique_input: int | None = None,
+        matched_unique: int | None = None,
+        written: int | None = None,
     ) -> None:
-        """Обновляет счетчики матчинга с SPIN3"""
-        update_data = {
+        """Обновляет накопленные счётчики матчинга с SPIN3 (прогресс по батчу)."""
+        update_data: dict[str, object] = {
             'total_to_match': total,
             'matched_count': matched,
         }
+        if unique_input is not None:
+            update_data['unique_input_count'] = unique_input
+        if matched_unique is not None:
+            update_data['matched_unique_count'] = matched_unique
+        if written is not None:
+            update_data['written_count'] = written
         if self.db is not None:
             await self.db.execute(
                 update(AggregationTask)
@@ -77,7 +140,7 @@ class AggregationService:
                 .values(**update_data)
             )
         else:
-            async with main_db_manager.get_session() as db:
+            async with self._session_factory() as db:
                 await db.execute(
                     update(AggregationTask)
                     .where(AggregationTask.nat_batch_id == batch_id)
@@ -124,76 +187,75 @@ class AggregationService:
             logger.exception(f'Aggregation failed for batch {batch_id}')
             raise
 
-    async def match_with_spin3(
+    async def _match_file(
         self,
         input_file: str,
         batch_id: UUID,
+        ctx: SpinMatchContext,
     ) -> dict[str, object]:
-        """Сопоставляет агрегированный NAT-файл с сессиями из SPIN3."""
-        logger.info(f'Starting SPIN3 matching for batch {batch_id}')
+        """Сопоставляет один aggregated-файл с SPIN3 в общем контексте батча.
+
+        Единственный режим вывода — дедуплицированный: одна строка на уникальную
+        полную сессию, уникальность по всему батчу (ctx.written_keys).
+        """
+        logger.info(f'Starting SPIN3 matching for file {Path(input_file).name}')
         await self.update_task_status(batch_id, 'matching_spin')
 
         rows_with_region = self._parse_aggregated_rows(input_file)
+        output_file = input_file.replace('.csv', '_spin_matched.csv')
+
         if not rows_with_region:
             logger.warning(
                 f'No valid rows found in {input_file}: empty NAT result, '
                 'completing with zero matches'
             )
-            output_file = input_file.replace('.csv', '_spin_matched.csv')
-            empty_results: dict[
-                tuple[str, int], tuple[SpinSessionResult | None, str]
-            ] = {}
-            await asyncio.to_thread(
-                self._write_spin_matched_csv,
-                output_file,
-                empty_results,
-                rows_with_region=[],
-                deduplicate=settings.SPIN_MATCH_DEDUPLICATE_OUTPUT,
+            await asyncio.to_thread(self._write_empty_csv, output_file)
+            return {'output_file': output_file, 'written_count': 0}
+
+        # Регион пары фиксируется по первому появлению в файле (first-wins, B6).
+        region_map: dict[tuple[str, int], str] = {}
+        for ip, ts, region in rows_with_region:
+            region_map.setdefault((ip, ts), region)
+
+        # Запрашиваем у Informix только пары, ещё не известные по батчу.
+        unknown_pairs = [key for key in region_map if key not in ctx.global_results]
+        if unknown_pairs:
+            unknown_regions = {key: region_map[key] for key in unknown_pairs}
+            new_results = await self._match_pairs_with_retries(
+                unknown_pairs, unknown_regions
             )
-            return {
-                'matched': 0,
-                'total': 0,
-                'output_file': output_file,
-                'written_count': 0,
-                'skipped_count': 0,
-            }
+            for key, session in new_results.items():
+                ctx.global_results[key] = (session, region_map[key])
 
-        total = len(rows_with_region)
-        await self.update_match_progress(batch_id, total=total, matched=0)
-        logger.info(f'Matching {total} records against SPIN3')
+        p_part = len(rows_with_region)
+        m_row_part = self._count_matched_rows(rows_with_region, ctx.global_results)
+        ctx.total_to_match += p_part
+        ctx.matched_count += m_row_part
 
-        results = await self._match_rows_with_retries(rows_with_region)
-        output_file = input_file.replace('.csv', '_spin_matched.csv')
-        deduplicate = settings.SPIN_MATCH_DEDUPLICATE_OUTPUT
-        written_count = await asyncio.to_thread(
-            self._write_spin_matched_csv,
+        written_part = await asyncio.to_thread(
+            self._write_new_matched_rows,
             output_file,
-            results,
-            rows_with_region=rows_with_region,
-            deduplicate=deduplicate,
+            region_map,
+            ctx.global_results,
+            ctx.written_keys,
         )
-        if deduplicate:
-            matched_count = len([r for r, _ in results.values() if r])
-        else:
-            matched_count = sum(
-                1
-                for ip, ts, _region in rows_with_region
-                if results.get((ip, ts), (None, ''))[0]
-            )
-        skipped_count = matched_count - written_count
-        logger.info(f'SPIN3 matching completed: {matched_count}/{total} matched')
         logger.info(
-            f'Output file written: {written_count} records '
-            f'({skipped_count} skipped due to validation)'
+            f'SPIN3 matching for {Path(input_file).name}: '
+            f'{m_row_part}/{p_part} rows matched, {written_part} new rows written'
         )
+        return {'output_file': output_file, 'written_count': written_part}
 
-        return {
-            'matched': matched_count,
-            'total': total,
-            'output_file': output_file,
-            'written_count': written_count,
-            'skipped_count': skipped_count,
-        }
+    @staticmethod
+    def _count_matched_rows(
+        rows_with_region: list[tuple[str, int, str]],
+        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+    ) -> int:
+        """M_row: число входных строк, для которых нашлась сессия (с дубликатами)."""
+        return sum(
+            1
+            for ip, ts, _region in rows_with_region
+            if results.get((ip, ts), (None, ''))[0]
+        )
 
     @staticmethod
     def _parse_aggregated_rows(input_file: str) -> list[tuple[str, int, str]]:
@@ -251,21 +313,16 @@ class AggregationService:
             logger.warning(f'Skipping malformed row: {row} ({e})')
             return None
 
-    async def _match_rows_with_retries(
+    async def _match_pairs_with_retries(
         self,
-        rows_with_region: list[tuple[str, int, str]],
-    ) -> dict[tuple[str, int], tuple[SpinSessionResult | None, str]]:
-        ip_ts_region_map: dict[tuple[str, int], str] = {
-            (ip, ts): region for ip, ts, region in rows_with_region
-        }
-        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]] = {}
-        batch_size = 100
+        pairs: list[tuple[str, int]],
+        regions: dict[tuple[str, int], str],
+    ) -> dict[tuple[str, int], SpinSessionResult | None]:
+        results: dict[tuple[str, int], SpinSessionResult | None] = {}
 
         for attempt in range(MAX_SPIN_TRANSFER_RETRIES):
             try:
-                await self._match_rows_once(
-                    rows_with_region, ip_ts_region_map, results, batch_size
-                )
+                await self._match_pairs_once(pairs, regions, results)
                 return results
             except Exception as e:
                 logger.warning(
@@ -286,86 +343,61 @@ class AggregationService:
 
         return results
 
-    async def _match_rows_once(
+    async def _match_pairs_once(
         self,
-        rows_with_region: list[tuple[str, int, str]],
-        ip_ts_region_map: dict[tuple[str, int], str],
-        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
-        batch_size: int,
+        pairs: list[tuple[str, int]],
+        regions: dict[tuple[str, int], str],
+        results: dict[tuple[str, int], SpinSessionResult | None],
     ) -> None:
-        adapter = InformixSPINAdapter()
-        for i in range(0, len(rows_with_region), batch_size):
-            chunk = rows_with_region[i : i + batch_size]
-            batch_pairs = [(ip, ts) for ip, ts, _ in chunk]
-            batch_regions = {(ip, ts): region for ip, ts, region in chunk}
+        adapter = self._adapter_factory()
+        batch_size = 100
+        for i in range(0, len(pairs), batch_size):
+            chunk = pairs[i : i + batch_size]
+            chunk_regions = {key: regions[key] for key in chunk}
             batch_results = await asyncio.to_thread(
                 adapter.find_sessions_by_ip_timestamp_batch,
-                ip_timestamp_pairs=batch_pairs,
-                region_by_key=batch_regions,
+                ip_timestamp_pairs=chunk,
+                region_by_key=chunk_regions,
             )
-            for key, session in batch_results.items():
-                region = ip_ts_region_map.get(key, '6')
-                results[key] = (session, region)
+            results.update(batch_results)
 
     @staticmethod
-    def _write_spin_matched_csv(
+    def _write_empty_csv(output_file: str) -> None:
+        """Создаёт пустой итоговый файл (сохраняет структуру output_files)."""
+        with open(output_file, 'w', encoding='cp1251', newline='') as f:
+            csv.writer(f, delimiter=';')
+
+    @staticmethod
+    def _write_new_matched_rows(
         output_file: str,
-        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
-        *,
-        rows_with_region: list[tuple[str, int, str]],
-        deduplicate: bool,
+        region_map: dict[tuple[str, int], str],
+        global_results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
+        written_keys: set[tuple[str, int]],
     ) -> int:
-        """Синхронная запись итогового CSV; вызывается через asyncio.to_thread."""
-        written_count = 0
+        """Записывает новые уникальные полные сессии файла (глобальный dedup).
+
+        Синхронная запись; вызывается через asyncio.to_thread. Пара, уже записанная
+        ранее (written_keys), повторно не пишется. Регион берётся из global_results
+        (первое появление пары по батчу).
+        """
+        written = 0
         with open(output_file, 'w', encoding='cp1251', newline='') as f:
             writer = csv.writer(f, delimiter=';')
-            if deduplicate:
-                written_count = AggregationService._write_rows_deduplicated(
-                    writer, results
-                )
-            else:
-                written_count = AggregationService._write_rows_per_input(
-                    writer, results, rows_with_region
-                )
-        return written_count
-
-    @staticmethod
-    def _write_rows_deduplicated(
-        writer: _CsvWriterProtocol,
-        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
-    ) -> int:
-        """Текущее поведение: одна строка на уникальную пару (IP, timestamp)."""
-        written = 0
-        for session, region in results.values():
-            if not session:
-                continue
-            if not AggregationService._is_complete_session(session):
-                logger.warning(f'Skipping incomplete session record: {session}')
-                continue
-            AggregationService._write_session_row(writer, session, region)
-            written += 1
-        return written
-
-    @staticmethod
-    def _write_rows_per_input(
-        writer: _CsvWriterProtocol,
-        results: dict[tuple[str, int], tuple[SpinSessionResult | None, str]],
-        rows_with_region: list[tuple[str, int, str]],
-    ) -> int:
-        """Поведение старой системы: каждая входная строка получает запись."""
-        written = 0
-        for ip, ts, _input_region in rows_with_region:
-            entry = results.get((ip, ts))
-            if entry is None:
-                continue
-            session, region = entry
-            if not session:
-                continue
-            if not AggregationService._is_complete_session(session):
-                logger.warning(f'Skipping incomplete session record: {session}')
-                continue
-            AggregationService._write_session_row(writer, session, region)
-            written += 1
+            for key in region_map:
+                entry = global_results.get(key)
+                if entry is None:
+                    continue
+                session, region = entry
+                if not session:
+                    continue
+                if not AggregationService._is_complete_session(session):
+                    logger.warning(f'Skipping incomplete session record: {session}')
+                    continue
+                if key in written_keys:
+                    continue
+                AggregationService._write_session_row(writer, session, region)
+                written_keys.add(key)
+                written += 1
         return written
 
     @staticmethod
@@ -398,7 +430,7 @@ class AggregationService:
 
     async def get_task(self, batch_id: UUID) -> AggregationTask | None:
         """Возвращает AggregationTask по batch_id или None."""
-        async with main_db_manager.get_session() as db:
+        async with self._session_factory() as db:
             result = await db.execute(
                 select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
             )
@@ -452,6 +484,7 @@ class AggregationService:
 
     @staticmethod
     def count_csv_lines(file_path: str) -> int:
+        """Считает непустые CSV-записи (не физические строки) — B10."""
         raw = Path(file_path).read_bytes()
         for encoding in ('utf-8-sig', 'cp1251'):
             try:
@@ -461,7 +494,8 @@ class AggregationService:
                 continue
         else:
             raise ValueError(f'Unable to decode {file_path} as utf-8-sig or cp1251')
-        return sum(1 for line in text.splitlines() if line.strip())
+        reader = csv.reader(StringIO(text), delimiter=';')
+        return sum(1 for row in reader if any(field.strip() for field in row))
 
     async def run_spin_matching_on_paths(
         self,
@@ -469,24 +503,36 @@ class AggregationService:
         agg_paths: list[str],
         total_lines: int,
     ) -> None:
-        """Сопоставляет список aggregated-файлов с SPIN и финализирует задачу."""
+        """Сопоставляет список aggregated-файлов с SPIN и финализирует задачу.
+
+        Ведёт глобальный контекст батча (dedup между частями), накапливает 6 счётчиков
+        и обновляет прогресс после каждой части.
+        """
         if not agg_paths:
             raise ValueError('No aggregated paths for SPIN matching')
 
+        ctx = SpinMatchContext()
         output_files: list[dict[str, object]] = []
-        total_matched = 0
 
         if total_lines == 0:
             # Пустой результат NAT: фиксируем нулевой прогресс, чтобы в API
             # было 0, а не null, и завершаем задачу как успешную.
-            await self.update_match_progress(batch_id, total=0, matched=0)
+            await self.update_match_progress(
+                batch_id,
+                total=0,
+                matched=0,
+                unique_input=0,
+                matched_unique=0,
+                written=0,
+            )
 
         for index, file_path in enumerate(agg_paths, start=1):
             logger.info(f'→ Starting SPIN matching for: {Path(file_path).name}')
 
-            spin_result = await self.match_with_spin3(
+            spin_result = await self._match_file(
                 input_file=file_path,
                 batch_id=batch_id,
+                ctx=ctx,
             )
 
             output_file_raw = spin_result.get('output_file')
@@ -494,10 +540,6 @@ class AggregationService:
                 raise ValueError(
                     f'SPIN matching produced no output file for {Path(file_path).name}'
                 )
-
-            matched_raw = spin_result.get('matched', 0)
-            if isinstance(matched_raw, int):
-                total_matched += matched_raw
 
             output_files.append(
                 {
@@ -508,11 +550,24 @@ class AggregationService:
             )
             logger.info(f'✓ Completed SPIN matching for: {Path(file_path).name}')
 
+            await self.update_match_progress(
+                batch_id,
+                total=ctx.total_to_match,
+                matched=ctx.matched_count,
+                unique_input=ctx.unique_input_count,
+                matched_unique=ctx.matched_unique_count,
+                written=ctx.written_count,
+            )
+
         await self.finalize_task(
             batch_id=batch_id,
             output_files=output_files,
             total_lines=total_lines,
-            matched_count=total_matched,
+            matched_count=ctx.matched_count,
+            total_to_match=ctx.total_to_match,
+            unique_input_count=ctx.unique_input_count,
+            matched_unique_count=ctx.matched_unique_count,
+            written_count=ctx.written_count,
         )
 
     async def finalize_task(
@@ -521,8 +576,13 @@ class AggregationService:
         output_files: list[dict[str, object]],
         total_lines: int,
         matched_count: int,
+        *,
+        total_to_match: int | None = None,
+        unique_input_count: int | None = None,
+        matched_unique_count: int | None = None,
+        written_count: int | None = None,
     ) -> None:
-        """Финализирует успешную задачу, сохраняя полный список output_files."""
+        """Финализирует успешную задачу, сохраняя полный список output_files и 6 счётчиков."""
         if not output_files:
             raise ValueError('output_files must not be empty on finalize')
 
@@ -534,13 +594,21 @@ class AggregationService:
                     f'output_files[{i}] must have aggregated_path and spin_matched_path'
                 )
 
-        update_data = {
+        update_data: dict[str, object] = {
             'status': 'completed',
             'completed_at': datetime.now(UTC),
             'output_files': output_files,
             'total_lines': total_lines,
             'matched_count': matched_count,
         }
+        if total_to_match is not None:
+            update_data['total_to_match'] = total_to_match
+        if unique_input_count is not None:
+            update_data['unique_input_count'] = unique_input_count
+        if matched_unique_count is not None:
+            update_data['matched_unique_count'] = matched_unique_count
+        if written_count is not None:
+            update_data['written_count'] = written_count
 
         if self.db is not None:
             await self.db.execute(
@@ -549,7 +617,7 @@ class AggregationService:
                 .values(**update_data)
             )
         else:
-            async with main_db_manager.get_session() as db:
+            async with self._session_factory() as db:
                 await db.execute(
                     update(AggregationTask)
                     .where(AggregationTask.nat_batch_id == batch_id)
@@ -571,7 +639,7 @@ class AggregationService:
                 )
             )
         else:
-            async with main_db_manager.get_session() as db:
+            async with self._session_factory() as db:
                 await db.execute(
                     update(AggregationTask)
                     .where(AggregationTask.nat_batch_id == batch_id)
@@ -584,7 +652,7 @@ class AggregationService:
                 await db.commit()
 
     async def _get_or_create_task(self, batch_id: UUID) -> AggregationTask:
-        async with main_db_manager.get_session() as db:
+        async with self._session_factory() as db:
             result = await db.execute(
                 select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
             )
@@ -596,7 +664,7 @@ class AggregationService:
             return task
 
     async def _load_batch(self, batch_id: UUID) -> NatBatch:
-        async with main_db_manager.get_session() as db:
+        async with self._session_factory() as db:
             result = await db.execute(select(NatBatch).where(NatBatch.id == batch_id))
             batch = result.scalar_one_or_none()
             if not batch:
@@ -604,7 +672,7 @@ class AggregationService:
             return batch
 
     async def _load_completed_tasks(self, batch_id: UUID) -> list[NatTask]:
-        async with main_db_manager.get_session() as db:
+        async with self._session_factory() as db:
             result = await db.execute(
                 select(NatTask).where(
                     NatTask.batch_id == batch_id,
@@ -623,7 +691,7 @@ class AggregationService:
             task.total_lines = processed_lines
             await self.db.commit()
         else:
-            async with main_db_manager.get_session() as db:
+            async with self._session_factory() as db:
                 result = await db.execute(
                     select(AggregationTask).where(
                         AggregationTask.nat_batch_id == task.nat_batch_id

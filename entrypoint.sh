@@ -1,10 +1,7 @@
 #!/bin/sh
 
-echo "Applying migrations..."
-alembic upgrade head || {
-  echo "Migrations failed. Exiting..."
-  exit 1
-}
+# Миграции схемы main DB выполняет только основной сервис (nat_request_intake).
+# Агрегатор не управляет схемой (SSOT), поэтому alembic здесь не запускается.
 
 echo "Starting app..."
 exec python -m app.main

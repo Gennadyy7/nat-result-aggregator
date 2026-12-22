@@ -1,5 +1,7 @@
 from collections.abc import Mapping
 
+from app.adapters.spin_errors import SpinLookupError
+
 GENERIC_ERROR_MESSAGE = 'Ошибка обработки'
 PERMISSION_DENIED_MESSAGE = 'Отказано в доступе'
 FILE_NOT_FOUND_MESSAGE = 'Файл не найден'
@@ -48,6 +50,7 @@ EXCEPTION_TYPE_MESSAGES: dict[type[BaseException], str] = {
     PermissionError: PERMISSION_DENIED_MESSAGE,
     FileNotFoundError: FILE_NOT_FOUND_MESSAGE,
     TimeoutError: TIMEOUT_MESSAGE,
+    SpinLookupError: SPIN_CONNECTION_FAILED_MESSAGE,
 }
 
 OSERROR_ERRNO_MESSAGES: dict[int, str] = {

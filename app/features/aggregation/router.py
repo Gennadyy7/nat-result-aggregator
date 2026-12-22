@@ -283,8 +283,11 @@ async def match_spin(
             task.status = 'pending'
             task.error_message = None
             task.completed_at = None
-            task.matched_count = 0
+            task.matched_count = None
             task.total_to_match = None
+            task.unique_input_count = None
+            task.matched_unique_count = None
+            task.written_count = None
         queue_entry = await AggregationQueueRepository(db).enqueue(
             batch_id,
             'spin_match',
@@ -391,10 +394,25 @@ def _attach_task_metrics(
 ) -> None:
     if result is None:
         return
+    response_data['total_lines'] = result.total_lines
     if result.matched_count is not None:
         response_data['matched_count'] = result.matched_count
     if result.total_to_match is not None:
         response_data['total_to_match'] = result.total_to_match
+    if result.unique_input_count is not None:
+        response_data['unique_input_count'] = result.unique_input_count
+    if result.matched_unique_count is not None:
+        response_data['matched_unique_count'] = result.matched_unique_count
+    if result.written_count is not None:
+        response_data['written_count'] = result.written_count
+    if result.total_to_match is not None:
+        response_data['parse_dropped_count'] = (
+            result.total_lines - result.total_to_match
+        )
+    if result.matched_unique_count is not None and result.written_count is not None:
+        response_data['skipped_incomplete_count'] = (
+            result.matched_unique_count - result.written_count
+        )
 
 
 def _attach_error(

@@ -1,13 +1,17 @@
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address
 import os
-from typing import TypedDict
+from typing import TYPE_CHECKING, TypedDict
 
-import jaydebeapi  # type: ignore[import-untyped]
-
+from app.adapters.spin_errors import SpinLookupError, SpinTableUnavailableError
 from app.core.database import informix_manager
 from app.core.logging import get_logger
 from app.models.main_service.constants import NatRegionCode
+
+if TYPE_CHECKING:
+    import jaydebeapi  # type: ignore[import-untyped]
 
 logger = get_logger(__name__)
 BELARUS_TZ = timezone(timedelta(hours=3))
@@ -574,21 +578,33 @@ class InformixSPINAdapter:
 
             best_start = None
             best_stop = None
+            any_table_queried = False
 
             for table_name in tables:
-                if best_start is None:
-                    start = self._find_session_by_status(
-                        table_name, ip_int, unix_ts, 'Start'
-                    )
-                    if start:
-                        best_start = start
+                try:
+                    if best_start is None:
+                        start = self._find_session_by_status(
+                            table_name, ip_int, unix_ts, 'Start'
+                        )
+                        any_table_queried = True
+                        if start:
+                            best_start = start
 
-                if best_start is None and best_stop is None:
-                    stop = self._find_session_by_status(
-                        table_name, ip_int, unix_ts, 'Stop'
-                    )
-                    if stop:
-                        best_stop = stop
+                    if best_start is None and best_stop is None:
+                        stop = self._find_session_by_status(
+                            table_name, ip_int, unix_ts, 'Stop'
+                        )
+                        any_table_queried = True
+                        if stop:
+                            best_stop = stop
+                except SpinTableUnavailableError:
+                    logger.debug(f'Table {table_name} unavailable, trying next')
+                    continue
+
+            if not any_table_queried:
+                raise SpinLookupError(
+                    f'SPIN3 lookup failed: all tables unavailable for {key}'
+                )
 
             results[key] = best_start or best_stop
 
@@ -837,14 +853,12 @@ class InformixSPINAdapter:
         except Exception as e:
             error_msg = str(e).lower()
             if 'not found' in error_msg or 'permission' in error_msg:
-                logger.debug(
-                    f'Table {table_name} not accessible (expected in test env)'
-                )
-            else:
-                logger.error(
-                    f'Error querying {table_name} for IP={ip_int}, ts={target_timestamp}: {e}'
-                )
-            return None
+                raise SpinTableUnavailableError(
+                    f'Table {table_name} not accessible: {e}'
+                ) from e
+            raise SpinLookupError(
+                f'Error querying {table_name} for IP={ip_int}, ts={target_timestamp}: {e}'
+            ) from e
 
     def _format_session_result(self, row: tuple[object, ...]) -> SpinSessionResult:
         """Конвертирует строку из БД в формат выходного файла."""
@@ -913,7 +927,7 @@ class InformixSPINAdapter:
         except Exception as e:
             error_msg = str(e).lower()
             if 'not found' in error_msg or 'permission' in error_msg:
-                logger.debug(f'Table {table_name} not accessible')
-            else:
-                logger.error(f'Error querying {table_name}: {e}')
-            return None
+                raise SpinTableUnavailableError(
+                    f'Table {table_name} not accessible: {e}'
+                ) from e
+            raise SpinLookupError(f'Error querying {table_name}: {e}') from e

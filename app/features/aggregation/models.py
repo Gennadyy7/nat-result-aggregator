@@ -1,7 +1,7 @@
 from datetime import datetime
 from uuid import UUID, uuid4
 
-from sqlalchemy import DateTime, Integer, String, Text, Uuid, func, text
+from sqlalchemy import JSON, DateTime, Integer, String, Text, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
@@ -45,10 +45,10 @@ class AggregationTask(Base):
         nullable=True,
     )
     output_files: Mapped[list[dict[str, object]]] = mapped_column(
-        JSONB,
+        JSONB().with_variant(JSON(), 'sqlite'),
         nullable=False,
         default=list,
-        server_default=text("'[]'::jsonb"),
+        server_default=text("'[]'"),
         comment=(
             'Файлы задачи: '
             '[{index, aggregated_path, spin_matched_path}, ...]. '
@@ -57,13 +57,36 @@ class AggregationTask(Base):
             'Без сплита — один элемент; со сплитом — по элементу на каждый part'
         ),
     )
-    total_lines: Mapped[int] = mapped_column(Integer, default=0)
+    total_lines: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        comment='R: строки агрегированного файла, поданные в SPIN (прошли _correct_line)',
+    )
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
     matched_count: Mapped[int | None] = mapped_column(
-        Integer, default=0, comment='Сколько записей сопоставлено с SPIN3'
+        Integer,
+        default=0,
+        comment='M_row: входные строки, для которых нашлась сессия SPIN3 (row-level, с дубликатами)',
     )
     total_to_match: Mapped[int | None] = mapped_column(
-        Integer, nullable=True, comment='Всего записей для сопоставления'
+        Integer,
+        nullable=True,
+        comment='P: строки, взятые в обработку (распарсены в ip/timestamp/region), сумма по батчу',
+    )
+    unique_input_count: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment='U: уникальные пары (ip, timestamp) среди взятых в обработку, по батчу',
+    )
+    matched_unique_count: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment='M_uniq: уникальные пары, для которых нашлась сессия SPIN3, по батчу',
+    )
+    written_count: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        comment='W: строки, реально записанные в итоговые файлы (уникальные полные сессии), по батчу',
     )
 
 
