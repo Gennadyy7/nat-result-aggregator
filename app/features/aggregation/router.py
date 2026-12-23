@@ -44,6 +44,26 @@ class MatchSpinRequest(BaseModel):
 QueueStatus = Literal['pending', 'processing', 'completed', 'failed']
 
 
+def _reset_task_for_force(task: AggregationTask) -> None:
+    """Reset task business status and counters for a force-restart.
+
+    spin_matched_path is cleared (index/aggregated_path are preserved) so
+    downstream does not read stale SPIN files during the new run.
+    total_lines is not reset (overwritten by the worker).
+    """
+    task.status = 'pending'
+    task.error_message = None
+    task.completed_at = None
+    task.matched_count = None
+    task.total_to_match = None
+    task.unique_input_count = None
+    task.matched_unique_count = None
+    task.written_count = None
+    task.output_files = [
+        {**item, 'spin_matched_path': None} for item in task.output_files
+    ]
+
+
 @debug_router.get('/debug/main-db')
 async def debug_main_db() -> dict[str, object]:
     """Проверка подключения к PostgreSQL основного сервиса."""
@@ -203,6 +223,17 @@ async def notify_batch(request: NotifyBatchRequest, force: bool = False) -> Resp
     logger.info(f'Received notify request for batch {batch_id} (force={force})')
 
     async with main_db_manager.get_session() as db:
+        if force:
+            task_result = await db.execute(
+                select(AggregationTask).where(AggregationTask.nat_batch_id == batch_id)
+            )
+            task = task_result.scalar_one_or_none()
+            if task is not None:
+                logger.info(
+                    f'Force notify: resetting task status for batch {batch_id} '
+                    f'(was {task.status})'
+                )
+                _reset_task_for_force(task)
         queue_entry = await AggregationQueueRepository(db).enqueue(
             batch_id,
             'aggregation',
@@ -280,14 +311,7 @@ async def match_spin(
                 }
                 for i, path in enumerate(source_paths, start=1)
             ]
-            task.status = 'pending'
-            task.error_message = None
-            task.completed_at = None
-            task.matched_count = None
-            task.total_to_match = None
-            task.unique_input_count = None
-            task.matched_unique_count = None
-            task.written_count = None
+            _reset_task_for_force(task)
         queue_entry = await AggregationQueueRepository(db).enqueue(
             batch_id,
             'spin_match',

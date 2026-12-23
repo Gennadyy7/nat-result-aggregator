@@ -661,6 +661,20 @@ python -m app.scripts.generate_large_test_file
 - **Фатальные ошибки (немедленный `failed`)**: `FileNotFoundError`, `PermissionError`, `ValueError` (например, невалидный CSV, путь вне директории `/app/data/aggregated`, отсутствие валидных строк). Повтор не имеет смысла.
 - **Транзитные ошибки (retry)**: Таймауты, ошибки сети (`httpx.HTTPError`), сбои подключения к Informix. Воркер сделает до `WORKER_MAX_ATTEMPTS` попыток с увеличивающейся задержкой (`base * 2^(attempt-1)`, макс. `WORKER_MAX_BACKOFF_SECONDS`).
 
+### Force-перезапуск и downstream (ASSOMI)
+
+`?force=true` на `/aggregation/notify` и `/aggregation/match-spin` сбрасывает
+бизнес-статус и счётчики `AggregationTask` и обнуляет `spin_matched_path` в
+`output_files`. Это отладочный инструмент. Каскадного сброса downstream нет:
+
+- ASSOMI-задача основного сервиса остаётся в прежнем статусе и не пересоздаётся
+  (`ensure_pending` идемпотентен по `aggregation_task_id`);
+- итоговое письмо не переотправляется (`result_emailed_at` уже установлен).
+
+После force-перезапуска SPIN обогащение ASSOMI может относиться к прежнему
+прогону. Расхождение видно в мониторинге основного сервиса по
+`assomi.spin_written_matches_input = false` (T ASSOMI ≠ W SPIN).
+
 ### Типичные проблемы
 | Проблема | Причина и решение |
 |----------|-------------------|
