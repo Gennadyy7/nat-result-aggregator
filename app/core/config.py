@@ -98,11 +98,6 @@ class Settings(BaseSettings):
         validation_alias='NAT_RESULT_AGGREGATOR_WORKER_MAX_BACKOFF_SECONDS',
     )
 
-    SPIN_MATCH_DEDUPLICATE_OUTPUT: bool = Field(
-        default=True,
-        validation_alias='SPIN_MATCH_DEDUPLICATE_OUTPUT',
-    )
-
     @model_validator(mode='after')
     def validate_keycloak_config(self) -> Self:
         if not self.KEYCLOAK_ENABLED:

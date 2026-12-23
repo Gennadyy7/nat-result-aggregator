@@ -1,9 +1,13 @@
-import time
+from __future__ import annotations
 
-import jaydebeapi  # type: ignore[import-untyped]
+import time
+from typing import TYPE_CHECKING
 
 from app.core.config import settings
 from app.core.logging import get_logger
+
+if TYPE_CHECKING:
+    import jaydebeapi  # type: ignore[import-untyped]
 
 logger = get_logger(__name__)
 
@@ -30,6 +34,8 @@ class InformixManager:
     def init(self) -> None:
         if self._conn is not None:
             return
+
+        import jaydebeapi  # type: ignore[import-untyped]  # noqa: PLC0415  # lazy: JVM не нужен при импорте модуля
 
         max_retries = 30
         retry_delay = 2
