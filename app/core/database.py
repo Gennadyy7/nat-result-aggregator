@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 import time
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,7 @@ JDBC_DRIVER_CLASS = 'com.informix.jdbc.IfxDriver'
 class InformixManager:
     def __init__(self) -> None:
         self._conn: jaydebeapi.Connection | None = None
+        self._lock = threading.Lock()
 
     def _get_jdbc_url(self) -> str:
         return (
@@ -31,14 +33,12 @@ class InformixManager:
             f'DELIMIDENT=Y'
         )
 
-    def init(self) -> None:
+    def init(self, max_retries: int = 30, retry_delay: float = 2) -> None:
         if self._conn is not None:
             return
 
         import jaydebeapi  # type: ignore[import-untyped]  # noqa: PLC0415  # lazy: JVM не нужен при импорте модуля
 
-        max_retries = 30
-        retry_delay = 2
         jdbc_url = self._get_jdbc_url()
 
         logger.info('JDBC URL: {}', jdbc_url)
@@ -90,15 +90,18 @@ class InformixManager:
             logger.info('Disconnected from Informix')
 
     def get_connection(self) -> jaydebeapi.Connection:
-        if self._conn is None:
-            logger.info('Informix connection is dead or missing, reconnecting...')
-            self.close()
-            self.init()
-
-        if self._conn is None:
-            raise RuntimeError('Failed to establish Informix connection')
-
-        return self._conn
+        with self._lock:
+            if self._conn is not None and not self._is_connection_alive():
+                logger.warning('Informix connection is dead, reconnecting...')
+                self.close()
+            if self._conn is None:
+                logger.info('Informix connection is missing, reconnecting...')
+                # Короткий бюджет для request-пути: healthcheck и запросы не
+                # должны блокироваться на 60 с (терпеливый retry — только на старте).
+                self.init(max_retries=2, retry_delay=1)
+            if self._conn is None:
+                raise RuntimeError('Failed to establish Informix connection')
+            return self._conn
 
 
 informix_manager = InformixManager()

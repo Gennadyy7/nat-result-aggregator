@@ -41,13 +41,10 @@ class InformixSPINAdapter:
     _FILTER_MAC = 'station_id'
     _FILTER_IP = 'framed_ip'
 
-    def __init__(self) -> None:
-        self._conn: jaydebeapi.Connection | None = None
-
     def _get_connection(self) -> jaydebeapi.Connection:
-        if self._conn is None:
-            self._conn = informix_manager.get_connection()
-        return self._conn
+        # Соединением владеет только informix_manager: он валидирует живость и
+        # переподключает мёртвое. Локальный кэш переживал бы переподключение.
+        return informix_manager.get_connection()
 
     def _get_effective_now(self) -> datetime:
         now = datetime.now(tz=BELARUS_TZ)

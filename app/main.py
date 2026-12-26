@@ -58,6 +58,7 @@ if settings.KEYCLOAK_ENABLED:
         user_mapper=map_user,
         exclude_patterns=[
             '^/$',
+            '/health',
             '/spin/health',
             '/docs',
             '/openapi.json',
@@ -94,8 +95,19 @@ def root() -> dict[str, str]:
     return {
         'service': 'spin-service',
         'docs': '/docs',
+        'liveness': '/health',
         'health': '/spin/health',
     }
+
+
+@app.get('/health')
+def health_check() -> dict[str, str]:
+    """Liveness проба контейнера: процесс жив.
+
+    Готовность Informix проверяется отдельно на /spin/health (readiness),
+    чтобы недоступность внешней SPIN3 не красила контейнер как unhealthy.
+    """
+    return {'status': 'ok'}
 
 
 def main() -> None:
