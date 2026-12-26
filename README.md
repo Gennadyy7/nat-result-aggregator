@@ -215,6 +215,15 @@ nat_result_aggregator/
 | `INFORMIX_URL` | Полный JDBC connection string | ✅* |
 | `INFORMIX_HOST` / `PORT` / `DATABASE` / `USER` / `PASSWORD` | Альтернатива INFORMIX_URL (собирается в строку) | ✅* |
 | `INFORMIX_SERVER_NAME` | Informix server name (default `informix`) | ❌ |
+| `INFORMIX_POOL_ENABLED` | `true` — bounded-пул соединений; `false` — одно соединение под coarse-lock (консервативный режим) | ❌ (default `true`) |
+| `INFORMIX_POOL_SIZE` | Жёсткий лимит живых соединений пула (default `5`) | ❌ |
+| `INFORMIX_POOL_RECYCLE` | Возраст (с) после которого соединение пересоздаётся (default `3600`) | ❌ |
+| `INFORMIX_POOL_BORROW_TIMEOUT` | Ожидание свободного соединения при исчерпании пула, с (default `5`) | ❌ |
+| `INFORMIX_POOL_VALIDATE_IDLE_SECONDS` | Валидация при выдаче только если соединение простаивало дольше (с); горячие доверяются (default `5`) | ❌ |
+| `INFORMIX_CONTIME` | `INFORMIXCONTIME`: таймаут connect и блокирующих socket-операций, с (default `120`) | ❌ |
+| `INFORMIX_CONRETRY` | `INFORMIXCONRETRY`: доп. попытки connect (default `1`) | ❌ |
+| `INFORMIX_SOC_KEEPALIVE` | TCP keepalive против idle-разрывов (default `true`) | ❌ |
+| `INFORMIX_LOCK_MODE_WAIT` | Ожидание блокировок, с: `0`=не ждать, `nn`=ждать nn (default `10`) | ❌ |
 | `SPIN_TEST_MODE` | `true` — форсирует 2025 год в lookup-таблицах адаптера | ❌ |
 | `DB_URL` **или** `MAIN_DB_*` | PostgreSQL основного сервиса (asyncpg) | ✅ |
 | `KEYCLOAK_ENABLED` | `false` — отключает JWT проверки (для local dev) | ❌ (default `true`) |
@@ -287,6 +296,15 @@ GET /spin/health
 Readiness по Informix: `200` — `{"status":"ok","database":"connected"}` |
 `503` — БД Informix недоступна. При обрыве соединения менеджер переподключается
 автоматически (короткий бюджет попыток в request-пути).
+
+#### Управление соединениями
+Запросы адаптера используют **bounded-пул** JDBC-соединений (`INFORMIX_POOL_SIZE`):
+эксклюзивная выдача на время запроса, валидация «остывших» соединений при выдаче,
+пересоздание мёртвых, recycle по возрасту. `/spin/health` работает на **выделенном
+probe-соединении** вне пула, поэтому длинные запросы не задерживают healthcheck.
+Сетевые зависания ограничены `INFORMIXCONTIME`, idle-разрывы смягчены keepalive.
+`INFORMIX_POOL_ENABLED=false` переключает запросы на одно соединение под coarse-lock.
+Ошибки запросов пробрасываются (не маскируются под «пустой результат»).
 
 ---
 
