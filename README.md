@@ -98,31 +98,31 @@ docker compose -f docker-compose.real.yml --env-file .env.real up -d --build
 docker compose -f docker-compose.real.yml ps
 docker compose -f docker-compose.real.yml logs -f spin_service spin_worker
 ```
-Порт с хоста: **8004** → контейнер **8002**.
+Порт с хоста: **8006** → контейнер **8002**.
 
 ### 4. Health check
 ```bash
-curl http://localhost:8004/spin/health
+curl http://localhost:8006/spin/health
 # → {"status":"ok","database":"connected"}
 ```
 
 ### 5. Примеры вызовов
 ```bash
 # NAT-пайплайн (service account)
-curl -X POST http://localhost:8004/aggregation/notify \
+curl -X POST http://localhost:8006/aggregation/notify \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <service_account_token>" \
   -d '{"batch_id": "22222222-2222-2222-2222-222222222222"}'
 
 # Manual: только SPIN (после prefill AggregationTask — см. контракт ниже)
-curl -X POST http://localhost:8004/aggregation/match-spin \
+curl -X POST http://localhost:8006/aggregation/match-spin \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <service_account_token>" \
   -d '{"batch_id": "33333333-3333-3333-3333-333333333333"}'
 
 # Статус (общий для обоих сценариев)
 curl -H "Authorization: Bearer <service_account_token>" \
-  http://localhost:8004/aggregation/status/22222222-2222-2222-2222-222222222222
+  http://localhost:8006/aggregation/status/22222222-2222-2222-2222-222222222222
 ```
 > **Примечание:** При `KEYCLOAK_ENABLED=false` (локальная разработка) middleware отключён, используется dev-пользователь с ролью `service:batch-notify` и `azp`, совпадающим с `BATCH_NOTIFY_CLIENT_ID`.
 
@@ -268,7 +268,7 @@ docker compose -f docker-compose.real.yml down
 ### Уровни доступа
 | Уровень | Эндпоинты | Требование |
 |---------|-----------|------------|
-| Публичные | `/`, `/spin/health`, `/docs`, `/openapi.json` | Без токена |
+| Публичные | `/`, `/health`, `/spin/health`, `/docs`, `/openapi.json` | Без токена |
 | User JWT | `/spin/sessions/*`, `/spin/debug/*`, `/aggregation/debug/*`, `/aggregation/queue` | `Authorization: Bearer <JWT>` |
 | Service account | `/aggregation/notify`, `/aggregation/match-spin`, `/aggregation/status/{id}` | JWT + `azp=BATCH_NOTIFY_CLIENT_ID` + роль `service:batch-notify` |
 
@@ -276,9 +276,17 @@ docker compose -f docker-compose.real.yml down
 
 ### Health
 ```http
+GET /health
+```
+Liveness проба контейнера (используется в HEALTHCHECK): `200` — `{"status":"ok"}`,
+пока процесс жив. Не зависит от Informix.
+
+```http
 GET /spin/health
 ```
-`200` — `{"status":"ok","database":"connected"}` | `503` — БД Informix недоступна.
+Readiness по Informix: `200` — `{"status":"ok","database":"connected"}` |
+`503` — БД Informix недоступна. При обрыве соединения менеджер переподключается
+автоматически (короткий бюджет попыток в request-пути).
 
 ---
 
@@ -502,7 +510,7 @@ $token = $env:TOKEN
 
 while ($true) {
     $resp = Invoke-RestMethod -Headers @{ Authorization = "Bearer $token" } `
-      -Uri "http://localhost:8004/aggregation/status/$batchId"
+      -Uri "http://localhost:8006/aggregation/status/$batchId"
 
     Write-Host "[$(Get-Date -Format 'HH:mm:ss')] $($resp.status) | matched $($resp.matched_count)/$($resp.total_to_match)"
 
@@ -522,10 +530,10 @@ TOKEN="<service_account_token>"
 
 while true; do
   STATUS=$(curl -s -H "Authorization: Bearer $TOKEN" \
-    "http://localhost:8004/aggregation/status/$BATCH_ID" | jq -r '.status')
+    "http://localhost:8006/aggregation/status/$BATCH_ID" | jq -r '.status')
   
   curl -s -H "Authorization: Bearer $TOKEN" \
-    "http://localhost:8004/aggregation/status/$BATCH_ID" | jq '{status, matched_count, total_to_match, output_files, error}'
+    "http://localhost:8006/aggregation/status/$BATCH_ID" | jq '{status, matched_count, total_to_match, output_files, error}'
     
   [[ "$STATUS" == "completed" || "$STATUS" == "failed" ]] && break
   sleep 10
@@ -581,7 +589,7 @@ start/19.05.2026 00:00:00;19.05.2026 23:59:59;10.20.30.41;178.124.10.56;1.1.1.1;
 
 Принудительный перезапуск:
 ```bash
-curl -X POST "http://localhost:8004/aggregation/notify?force=true" \
+curl -X POST "http://localhost:8006/aggregation/notify?force=true" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer <token>" \
   -d '{"batch_id":"..."}'
@@ -619,9 +627,9 @@ curl -X POST "http://localhost:8080/realms/fastapi_keycloak_integration_realm/pr
 ### Полезные команды
 ```bash
 # JWT debug (при KEYCLOAK_ENABLED=true)
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/main-db
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/debug/batches
-curl -H "Authorization: Bearer $TOKEN" http://localhost:8004/aggregation/queue
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8006/aggregation/debug/main-db
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8006/aggregation/debug/batches
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8006/aggregation/queue
 
 # Проверка файлов
 ls -lh ./app/data/aggregated/
