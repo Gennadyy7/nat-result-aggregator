@@ -3,15 +3,12 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from ipaddress import IPv4Address
 import os
-from typing import TYPE_CHECKING, TypedDict
+from typing import TypedDict
 
 from app.adapters.spin_errors import SpinLookupError, SpinTableUnavailableError
 from app.core.database import informix_manager
 from app.core.logging import get_logger
 from app.models.main_service.constants import NatRegionCode
-
-if TYPE_CHECKING:
-    import jaydebeapi  # type: ignore[import-untyped]
 
 logger = get_logger(__name__)
 BELARUS_TZ = timezone(timedelta(hours=3))
@@ -40,11 +37,6 @@ class InformixSPINAdapter:
     _FILTER_LOGIN = 'login'
     _FILTER_MAC = 'station_id'
     _FILTER_IP = 'framed_ip'
-
-    def _get_connection(self) -> jaydebeapi.Connection:
-        # Соединением владеет только informix_manager: он валидирует живость и
-        # переподключает мёртвое. Локальный кэш переживал бы переподключение.
-        return informix_manager.get_connection()
 
     def _get_effective_now(self) -> datetime:
         now = datetime.now(tz=BELARUS_TZ)
@@ -203,43 +195,25 @@ class InformixSPINAdapter:
             ORDER BY s.timestamp
         """
 
-        conn = self._get_connection()
         sessions: list[dict[str, object]] = []
-
-        try:
-            logger.info(
-                'Querying sessions from {} with LEFT JOIN: {}={}, ts=[{}, {}]',
-                table_name,
-                filter_field,
-                filter_value,
-                ts_from,
-                ts_to,
-            )
-
+        logger.info(
+            'Querying sessions from {} with LEFT JOIN: {}={}, ts=[{}, {}]',
+            table_name,
+            filter_field,
+            filter_value,
+            ts_from,
+            ts_to,
+        )
+        with informix_manager.connection() as conn:
             cursor = conn.cursor()
             try:
                 cursor.execute(sql, [ts_from, ts_to, filter_value, ts_from, ts_to])
                 rows = cursor.fetchall()
-
                 logger.info('Table {} returned {} sessions', table_name, len(rows))
-
                 for row in rows:
-                    session = self._row_to_session(row)
-                    sessions.append(session)
+                    sessions.append(self._row_to_session(row))
             finally:
                 cursor.close()
-
-        except Exception as e:
-            logger.error(
-                'CRITICAL ERROR querying table {} (field={}, value={}, ts=[{}, {}]): {}',
-                table_name,
-                filter_field,
-                filter_value,
-                ts_from,
-                ts_to,
-                e,
-                exc_info=True,
-            )
 
         return sessions
 
@@ -306,39 +280,23 @@ class InformixSPINAdapter:
 
         sql = ' UNION ALL '.join(union_parts) + ' ORDER BY timestamp_start'
 
-        conn = self._get_connection()
         sessions: list[dict[str, object]] = []
-
-        try:
-            logger.info(
-                'Querying sessions from {} tables with UNION ALL: {}={}',
-                len(union_parts),
-                filter_field,
-                filter_value,
-            )
-
+        logger.info(
+            'Querying sessions from {} tables with UNION ALL: {}={}',
+            len(union_parts),
+            filter_field,
+            filter_value,
+        )
+        with informix_manager.connection() as conn:
             cursor = conn.cursor()
             try:
                 cursor.execute(sql, params)
                 rows = cursor.fetchall()
-
                 logger.info('Found {} sessions total', len(rows))
-
                 for row in rows:
-                    session = self._row_to_session(row)
-                    sessions.append(session)
+                    sessions.append(self._row_to_session(row))
             finally:
                 cursor.close()
-
-        except Exception as e:
-            logger.error(
-                'CRITICAL ERROR querying sessions (field={}, value={}, tables={}): {}',
-                filter_field,
-                filter_value,
-                len(union_parts),
-                e,
-                exc_info=True,
-            )
 
         return sessions
 
@@ -824,38 +782,37 @@ class InformixSPINAdapter:
         Поиск одной сессии в одной таблице по IP+timestamp.
         Start и Stop извлекаются одним запросом (приоритет Start как в Java).
         """
-        conn = self._get_connection()
-
-        try:
-            sql = self._build_session_match_sql(table_name)
-            cursor = conn.cursor()
+        with informix_manager.connection() as conn:
             try:
-                cursor.execute(
-                    sql,
-                    [
-                        ip_int,
-                        target_timestamp,
-                        target_timestamp,
-                        target_timestamp,
-                        target_timestamp,
-                    ],
-                )
-                row = cursor.fetchone()
-                if row:
-                    return self._format_session_result(row)
-            finally:
-                cursor.close()
-            return None
+                sql = self._build_session_match_sql(table_name)
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(
+                        sql,
+                        [
+                            ip_int,
+                            target_timestamp,
+                            target_timestamp,
+                            target_timestamp,
+                            target_timestamp,
+                        ],
+                    )
+                    row = cursor.fetchone()
+                    if row:
+                        return self._format_session_result(row)
+                finally:
+                    cursor.close()
+                return None
 
-        except Exception as e:
-            error_msg = str(e).lower()
-            if 'not found' in error_msg or 'permission' in error_msg:
-                raise SpinTableUnavailableError(
-                    f'Table {table_name} not accessible: {e}'
+            except Exception as e:
+                error_msg = str(e).lower()
+                if 'not found' in error_msg or 'permission' in error_msg:
+                    raise SpinTableUnavailableError(
+                        f'Table {table_name} not accessible: {e}'
+                    ) from e
+                raise SpinLookupError(
+                    f'Error querying {table_name} for IP={ip_int}, ts={target_timestamp}: {e}'
                 ) from e
-            raise SpinLookupError(
-                f'Error querying {table_name} for IP={ip_int}, ts={target_timestamp}: {e}'
-            ) from e
 
     def _format_session_result(self, row: tuple[object, ...]) -> SpinSessionResult:
         """Конвертирует строку из БД в формат выходного файла."""
@@ -885,46 +842,46 @@ class InformixSPINAdapter:
         Для Start: самая поздняя сессия с timestamp <= target.
         Для Stop: самая ранняя сессия с timestamp >= target.
         """
-        conn = self._get_connection()
         max_session_duration = 6 * 24 * 60 * 60
 
-        try:
-            if status_type == 'Start':
-                sql = f"""
-                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                FROM {table_name}
-                WHERE framed_ip = ?
-                AND status_type = 'Start'
-                AND timestamp <= ?
-                AND timestamp >= (? - {max_session_duration})
-                ORDER BY timestamp DESC
-                """
-                params = [ip_int, target_timestamp, target_timestamp]
-            else:
-                sql = f"""
-                SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
-                FROM {table_name}
-                WHERE framed_ip = ?
-                AND status_type = 'Stop'
-                AND timestamp >= ?
-                AND timestamp <= (? + {max_session_duration})
-                ORDER BY timestamp ASC
-                """
-                params = [ip_int, target_timestamp, target_timestamp]
-
-            cursor = conn.cursor()
+        with informix_manager.connection() as conn:
             try:
-                cursor.execute(sql, params)
-                row = cursor.fetchone()
-                if row:
-                    return self._format_session_result(row)
-            finally:
-                cursor.close()
-            return None
-        except Exception as e:
-            error_msg = str(e).lower()
-            if 'not found' in error_msg or 'permission' in error_msg:
-                raise SpinTableUnavailableError(
-                    f'Table {table_name} not accessible: {e}'
-                ) from e
-            raise SpinLookupError(f'Error querying {table_name}: {e}') from e
+                if status_type == 'Start':
+                    sql = f"""
+                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                    FROM {table_name}
+                    WHERE framed_ip = ?
+                    AND status_type = 'Start'
+                    AND timestamp <= ?
+                    AND timestamp >= (? - {max_session_duration})
+                    ORDER BY timestamp DESC
+                    """
+                    params = [ip_int, target_timestamp, target_timestamp]
+                else:
+                    sql = f"""
+                    SELECT FIRST 1 user_name, framed_ip, timestamp, status_type, station_id
+                    FROM {table_name}
+                    WHERE framed_ip = ?
+                    AND status_type = 'Stop'
+                    AND timestamp >= ?
+                    AND timestamp <= (? + {max_session_duration})
+                    ORDER BY timestamp ASC
+                    """
+                    params = [ip_int, target_timestamp, target_timestamp]
+
+                cursor = conn.cursor()
+                try:
+                    cursor.execute(sql, params)
+                    row = cursor.fetchone()
+                    if row:
+                        return self._format_session_result(row)
+                finally:
+                    cursor.close()
+                return None
+            except Exception as e:
+                error_msg = str(e).lower()
+                if 'not found' in error_msg or 'permission' in error_msg:
+                    raise SpinTableUnavailableError(
+                        f'Table {table_name} not accessible: {e}'
+                    ) from e
+                raise SpinLookupError(f'Error querying {table_name}: {e}') from e
