@@ -39,6 +39,21 @@ class Settings(BaseSettings):
     INFORMIX_POOL_RECYCLE: int = 3600
     INFORMIX_ECHO: bool = False
 
+    # Bounded connection pool (INFORMIX_POOL_SIZE is the hard cap on live
+    # connections; MAX_OVERFLOW is reserved/unused by the simple bounded pool).
+    INFORMIX_POOL_ENABLED: bool = True
+    INFORMIX_POOL_BORROW_TIMEOUT: float = 5.0
+    # Validate a pooled connection on borrow only if it has been idle longer than
+    # this (seconds); hot connections are trusted to avoid an extra round-trip.
+    INFORMIX_POOL_VALIDATE_IDLE_SECONDS: float = 5.0
+
+    # JDBC network/lock timeouts and keepalive (see IBM Informix JDBC docs).
+    # INFORMIXCONTIME bounds both connect and blocking socket operations (seconds).
+    INFORMIX_CONTIME: int = 120
+    INFORMIX_CONRETRY: int = 1
+    INFORMIX_SOC_KEEPALIVE: bool = True
+    INFORMIX_LOCK_MODE_WAIT: int = 10
+
     main_db_url_env: str | None = Field(default=None, validation_alias='DB_URL')
 
     MAIN_DB_HOST: str | None = None

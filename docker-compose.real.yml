@@ -5,7 +5,7 @@ services:
       dockerfile: Dockerfile
     container_name: spin_backend_real
     ports:
-      - "8004:8002"
+      - "8006:8002"
     env_file:
       - ./.env.real
     volumes:
@@ -16,11 +16,14 @@ services:
       - nat_shared_network
       - keycloak_network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8002/spin/health"]
+      # Liveness контейнера (/health), а не готовность Informix (/spin/health):
+      # недоступность внешней SPIN3 не должна красить контейнер как unhealthy.
+      test: ["CMD", "curl", "-f", "http://localhost:8002/health"]
       interval: 10s
       timeout: 5s
       retries: 5
-      start_period: 30s
+      # Покрывает окно старта Informix init (до 30 попыток x 2 с = 60 с) с запасом.
+      start_period: 90s
     restart: unless-stopped
 
   spin_worker:
