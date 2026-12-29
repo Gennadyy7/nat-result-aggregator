@@ -35,12 +35,10 @@ class Settings(BaseSettings):
     INFORMIX_SERVER_NAME: str = 'informix'
 
     INFORMIX_POOL_SIZE: int = 5
-    INFORMIX_MAX_OVERFLOW: int = 10
     INFORMIX_POOL_RECYCLE: int = 3600
-    INFORMIX_ECHO: bool = False
 
-    # Bounded connection pool (INFORMIX_POOL_SIZE is the hard cap on live
-    # connections; MAX_OVERFLOW is reserved/unused by the simple bounded pool).
+    # Bounded connection pool: INFORMIX_POOL_SIZE is the hard cap on live
+    # connections.
     INFORMIX_POOL_ENABLED: bool = True
     INFORMIX_POOL_BORROW_TIMEOUT: float = 5.0
     # Validate a pooled connection on borrow only if it has been idle longer than

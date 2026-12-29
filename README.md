@@ -3,7 +3,7 @@
 [![Python](https://img.shields.io/badge/python-3.12-blue.svg)](https://www.python.org/downloads/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.136-green.svg)](https://fastapi.tiangolo.com/)
 [![Docker](https://img.shields.io/badge/docker-✓-2496ed.svg)](https://www.docker.com/)
-[![PostgreSQL](https://img.shields.io/badge/postgresql-16-336791.svg)](https://www.postgresql.org/)
+[![PostgreSQL](https://img.shields.io/badge/postgresql-17-336791.svg)](https://www.postgresql.org/)
 [![Informix](https://img.shields.io/badge/informix-JDBC-orange.svg)](https://www.ibm.com/products/informix)
 
 > Микросервис для работы с БД SPIN3 (Informix), агрегации результатов NAT и сопоставления их с RADIUS-сессиями.
@@ -44,7 +44,7 @@ REST API для поиска RADIUS-сессий по:
 - Wi‑Fi (`region=8`) — `wifi_YYYY:sb_m*`.
 
 ### 2. Агрегация результатов NAT
-По уведомлению от основного сервиса скачивает файлы `NatTask`, объединяет их в единый CSV, очищает от мусора (sanitize), и при размере **> 300 MB** разбивает на части (макс. 10 частей по ~250 MB), затем запускает SPIN matching.
+По уведомлению от основного сервиса скачивает файлы `NatTask`, объединяет их в единый CSV, очищает от мусора (sanitize), и при размере **> 300 MB** разбивает на части (до 10 частей; оценка размера в коде завышена вдвое — фактические части ~125 MB; **строки сверх 10 частей молча отбрасываются**), затем запускает SPIN matching.
 
 ### 3. Сопоставление с сессиями SPIN3
 Для каждой записи (IP + timestamp) ищет RADIUS-сессию в Informix и пишет итоговый файл `*_spin_matched.csv`.
@@ -85,12 +85,14 @@ cp .env.example .env.real
 # Отредактировать переменные под вашу среду (см. раздел Конфигурация)
 ```
 
-### 2. Миграции БД (Критически важно!)
-Перед первым запуском необходимо применить миграции для создания durable-очереди `aggregation_queue`. Без этого шага воркер будет падать с ошибкой отсутствия таблицы.
+### 2. Схема БД и сети
+Схему общей PostgreSQL (включая `aggregation_tasks` и durable-очередь `aggregation_queue`) создаёт **alembic основного сервиса `nat_request_intake`** — он SSOT схемы. У агрегатора нет собственных миграций; отдельного `alembic upgrade head` здесь не требуется (и не существует). Убедитесь, что миграции intake применены к той же БД, иначе воркер упадёт с отсутствием таблиц.
+
+Compose агрегатора использует две external-сети — создайте их перед первым запуском (сеть keycloak появляется при подъёме dev-стека intake):
 ```bash
-docker compose -f docker-compose.real.yml --env-file .env.real run --rm spin_service alembic upgrade head
+docker network create nat_shared_network
+# nat_request_intake_keycloak_network создаётся docker compose intake
 ```
-> **Примечание:** Миграции используют отдельную таблицу версий `nat_result_aggregator_alembic_version`, чтобы не конфликтовать с миграциями основного сервиса.
 
 ### 3. Запуск
 ```bash
@@ -170,7 +172,6 @@ curl -H "Authorization: Bearer <service_account_token>" \
 ### Структура проекта
 ```text
 nat_result_aggregator/
-├── alembic/                     # Миграции БД (версионирование схемы очереди)
 ├── app/
 │   ├── main.py                  # FastAPI (API)
 │   ├── worker/main.py           # Точка входа durable aggregation worker
@@ -189,9 +190,7 @@ nat_result_aggregator/
 │   │       ├── errors.py        # Маппинг технических ошибок в user-facing сообщения
 │   │       └── models.py        # SQLAlchemy модели AggregationTask и QueueEntry
 │   ├── adapters/informix_adapter.py # Логика запросов к SPIN3 (партиции, JOIN)
-│   ├── models/main_service/     # SQLAlchemy модели NatIntake, NatBatch, NatTask
-│   └── scripts/
-│       └── generate_large_test_file.py # Утилита для генерации тестовых CSV >300 МБ
+│   └── models/main_service/     # SQLAlchemy модели NatIntake, NatBatch, NatTask
 ├── .env.example
 ├── docker-compose.real.yml      # Определение сервисов spin_service и spin_worker
 ├── Dockerfile
@@ -665,8 +664,8 @@ docker exec -it app_db psql -U app_user -d app_db -c \
   "SELECT nat_batch_id, processing_type, status, attempt_count, worker_id, error_message
    FROM aggregation_queue ORDER BY created_at DESC LIMIT 10;"
 
-# Генерация тестового файла >300 МБ для проверки логики разбиения
-python -m app.scripts.generate_large_test_file
+# Тестовый файл >300 МБ для проверки разбиения генерируется любым CSV-генератором
+# (в репозитории нет готовой утилиты); формат — 6 или 8 полей, разделитель ';'.
 ```
 
 ### Глубокая логика SPIN matching (для разработчика)

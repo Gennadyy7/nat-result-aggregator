@@ -14,8 +14,9 @@ RUN poetry self add poetry-plugin-export
 WORKDIR /app
 COPY pyproject.toml poetry.lock ./
 
+# Export from the committed poetry.lock: re-locking at build time would make
+# images non-reproducible and silently drift dependency versions.
 RUN poetry config virtualenvs.create false && \
-    poetry lock && \
     poetry export -f requirements.txt --output requirements.txt --without-hashes && \
     pip install --no-cache-dir -r requirements.txt && \
     rm requirements.txt && \

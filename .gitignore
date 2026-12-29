@@ -13,8 +13,6 @@ sdist/
 var/
 data/
 db/
-scripts/
-tests/
 *.egg-info/
 .installed.cfg
 *.egg
@@ -46,6 +44,7 @@ coverage.xml
 *.cover
 .hypothesis/
 .pytest_cache/
+.ruff_cache/
 
 # SonarQube local scanner output
 .sonar/
@@ -119,7 +118,3 @@ dmypy.json
 .Trashes
 ehthumbs.db
 Thumbs.db
-
-docker-compose.spin.yml
-Dockerfile.app
-Dockerfile.validation

@@ -64,7 +64,7 @@ class MainDBManager:
         try:
             self._engine = create_async_engine(
                 db_url,
-                echo=settings.INFORMIX_ECHO,
+                echo=False,
                 pool_pre_ping=True,
                 pool_size=20,
                 max_overflow=40,
